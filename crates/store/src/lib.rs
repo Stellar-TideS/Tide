@@ -10,10 +10,12 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use tide_core::{ContractAddress, EventStage, Network};
 
+mod backfill;
 mod contracts;
 mod events;
 mod json;
 mod webhooks;
+pub use backfill::{BackfillJob, BackfillPage, JobCounts, JobStatus, NewBackfill, Redecoded};
 pub use contracts::{ExecutableChange, WatchedContract};
 pub use events::{EventQuery, Order};
 pub use json::EventDto;
@@ -222,6 +224,8 @@ impl Store {
 
     /// Atomically inserts a page of events and executable changes, queues webhook
     /// deliveries for them, and advances the cursor from `prev` to `next`.
+    /// `watched` is the page's first ledger and the contracts it was read for: those seen
+    /// for the first time get `live_from` set to that ledger.
     /// Returns the number of deliveries queued.
     ///
     /// Event inserts are idempotent. The cursor only moves if it still equals `prev`,
@@ -231,10 +235,23 @@ impl Store {
         network: Network,
         prev: Option<&Cursor>,
         next: &Cursor,
+        (first, watched): (u32, &[ContractAddress]),
         events: &[NewEvent],
         changes: &[ExecutableChange],
     ) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
+        if !watched.is_empty() {
+            let ids: Vec<&str> = watched.iter().map(|c| c.as_str()).collect();
+            sqlx::query(
+                "UPDATE contracts SET live_from = $3
+                 WHERE network = $1 AND contract_id = ANY($2) AND live_from IS NULL",
+            )
+            .bind(network.as_str())
+            .bind(&ids)
+            .bind(i64::from(first))
+            .execute(&mut *tx)
+            .await?;
+        }
 
         let created = self.ensure_partitions(&mut tx, events).await?;
         for chunk in events.chunks(INSERT_CHUNK) {
@@ -286,12 +303,17 @@ impl Store {
                 .await?;
         }
         tx.commit().await?;
+        self.remember_partitions(created);
+        Ok(queued)
+    }
+
+    /// Caches partitions created by a committed transaction.
+    pub(crate) fn remember_partitions(&self, created: Vec<u32>) {
         if !created.is_empty()
             && let Ok(mut known) = self.partitions.lock()
         {
             known.extend(created);
         }
-        Ok(queued)
     }
 
     /// Newest events first, for inspection from the CLI.
@@ -337,7 +359,7 @@ impl Store {
 
     /// Creates any missing partitions for the events' ledgers inside `tx`.
     /// Returns the partition starts it created, to cache after commit.
-    async fn ensure_partitions(
+    pub(crate) async fn ensure_partitions(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         events: &[NewEvent],
@@ -373,11 +395,15 @@ impl Store {
     }
 }
 
-async fn insert_events(
+/// Inserts events, skipping ones already stored. Returns how many were new.
+pub(crate) async fn insert_events(
     tx: &mut Transaction<'_, Postgres>,
     network: Network,
     events: &[NewEvent],
-) -> Result<()> {
+) -> Result<u64> {
+    if events.is_empty() {
+        return Ok(0);
+    }
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO events (network, ledger, tx_index, event_index, op_index, stage, contract_id,
          tx_hash, tx_successful, close_time, event_type, name, topics, data, event_xdr,
@@ -419,8 +445,7 @@ async fn insert_events(
         )));
     }
     qb.push(" ON CONFLICT DO NOTHING");
-    qb.build().execute(&mut **tx).await?;
-    Ok(())
+    Ok(qb.build().execute(&mut **tx).await?.rows_affected())
 }
 
 pub(crate) fn stored_event(r: &sqlx::postgres::PgRow) -> Result<StoredEvent> {

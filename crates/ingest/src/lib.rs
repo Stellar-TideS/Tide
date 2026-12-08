@@ -1,5 +1,8 @@
-//! Ledger ingestion: RPC client, ledger validation and the live ingest loop.
+//! Ledger ingestion: RPC and data lake sources, ledger validation, the live ingest loop
+//! and backfill jobs.
 
+pub mod backfill;
+pub mod datalake;
 pub mod ingester;
 pub mod ledger;
 pub mod pipeline;
@@ -35,4 +38,18 @@ pub fn describe_metrics() {
         "Webhook deliveries queued by ingestion."
     );
     describe_counter!("tide_ingest_errors_total", "Failed ingest steps by kind.");
+    describe_counter!(
+        "tide_ingest_lake_ledgers_total",
+        "Ledgers live ingestion read from the data lake."
+    );
+    describe_counter!(
+        "tide_backfill_ledgers_total",
+        "Ledgers read by backfill jobs."
+    );
+    describe_counter!(
+        "tide_backfill_events_total",
+        "Events found by backfill jobs (stored or already present)."
+    );
+    describe_counter!("tide_backfill_errors_total", "Failed backfill steps.");
+    describe_gauge!("tide_backfill_jobs", "Backfill jobs by status.");
 }

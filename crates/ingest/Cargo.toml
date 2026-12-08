@@ -22,6 +22,11 @@ metrics.workspace = true
 sha2.workspace = true
 hex.workspace = true
 rand.workspace = true
+object_store.workspace = true
+zstd.workspace = true
+bytes.workspace = true
+futures.workspace = true
+url.workspace = true
 
 [features]
 fixtures = []

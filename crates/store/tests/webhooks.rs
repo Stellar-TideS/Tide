@@ -120,7 +120,7 @@ async fn enqueue_filters_lease_and_replay() {
         event(10, 3, &b, "transfer", "1"),
     ];
     let queued = s
-        .commit_page(Network::Testnet, None, &cursor(10), &page, &[])
+        .commit_page(Network::Testnet, None, &cursor(10), (1, &[]), &page, &[])
         .await
         .unwrap();
     assert_eq!(queued, 3 + 1 + 1);

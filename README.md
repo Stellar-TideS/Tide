@@ -2,13 +2,14 @@
 
 Soroban event indexer and webhook service for Stellar. You register a contract ID, and Tide decodes, stores and serves its events.
 
-Status: **phase (d)**:
+Status: **phase (e)**:
 - **(a)** live ingestion and generic decoding;
 - **(b)** spec-based decoding, upgrade tracking and standard token events;
 - **(c)** HTTP query API, live Server-Sent Events stream and OpenAPI;
-- **(d)** webhooks: signed, ordered, at-least-once delivery with retries, dead letters and replay.
+- **(d)** webhooks: signed, ordered, at-least-once delivery with retries, dead letters and replay;
+- **(e)** history from the Stellar ledger data lake: backfill jobs, and live ingestion that reads past RPC retention.
 
-Data lake backfill and multi-tenancy come in later phases.
+Multi-tenancy comes in phase (f).
 
 ## How it works
 
@@ -25,7 +26,7 @@ Events from registered contracts are decoded to JSON (see [Decoding](#decoding))
 | `tide-core` | Shared types: `Network`, `ContractAddress`, `Executable`, `EventStage` |
 | `tide-decode` | Contract specs, spec-based and token decoding, `ScVal` → JSON |
 | `tide-store` | Postgres schema, migrations, the atomic page commit, partitions, specs and executables |
-| `tide-ingest` | RPC client, ledger checks, executable resolution, the per-network ingest loop |
+| `tide-ingest` | RPC and data lake clients, ledger checks, executable resolution, the per-network ingest loop, backfill jobs |
 | `tide-webhooks` | Delivery worker, payload signing, secrets at rest, endpoint address checks |
 | `tide-api` | HTTP API (axum), SSE stream, webhook management, OpenAPI (utoipa) |
 | `tide-cli` | The `tide` binary |
@@ -50,9 +51,9 @@ cargo run -p tide-cli -- contracts spec testnet <C…> # decoded spec and execut
 
 The first run starts at the RPC's latest ledger. Use `--testnet-start-ledger N` to start at ledger N instead; it must be within the RPC retention window, about 7 days. After the first run, Tide always resumes from the stored cursor.
 
-To serve the API: `cargo run -p tide-cli -- serve` (see [API](#api)). To deliver webhooks: `cargo run -p tide-cli -- worker` (see [Webhooks](#webhooks)). Ingester, API and worker are separate processes and can be scaled independently; they share only Postgres.
+To serve the API: `cargo run -p tide-cli -- serve` (see [API](#api)). To deliver webhooks: `cargo run -p tide-cli -- worker` (see [Webhooks](#webhooks)). To index past events: `cargo run -p tide-cli -- backfill run` (see [Backfill](#backfill)). Ingester, API, worker and backfill runner are separate processes and can be scaled independently; they share only Postgres.
 
-To run Tide in Docker against public testnet, set `TIDE_SECRET_KEY` (for example `export TIDE_SECRET_KEY=$(openssl rand -hex 32)`) and run `docker compose --profile app up -d`. This starts the ingester, the API on `:8080` and the webhook worker.
+To run Tide in Docker against public testnet, set `TIDE_SECRET_KEY` (for example `export TIDE_SECRET_KEY=$(openssl rand -hex 32)`) and run `docker compose --profile app up -d`. This starts the ingester and backfill runner (both reading the public data lake when they need history), the API on `:8080` and the webhook worker.
 
 `docker compose --profile local up -d quickstart` starts a standalone network with RPC at `http://localhost:8000/rpc`. To index it, use network `local` and set `TIDE_LOCAL_RPC_URL=http://localhost:8000/rpc`. Tide checks that the RPC reports the standalone passphrase, `Standalone Network ; February 2017`.
 
@@ -65,6 +66,9 @@ To run Tide in Docker against public testnet, set `TIDE_SECRET_KEY` (for example
 | `TIDE_{TESTNET,MAINNET,LOCAL}_START_LEDGER` | latest | First ledger, used only when there is no cursor yet |
 | `TIDE_BATCH_SIZE` | 10 | Ledgers per `getLedgers` call (a mainnet ledger is about 1 MB of XDR) |
 | `TIDE_POLL_INTERVAL_MS` | 2000 | Wait between polls once caught up |
+| `TIDE_{TESTNET,MAINNET,LOCAL}_DATALAKE_URL` | (unset) | Ledger data lake for that network (ingester and backfill runner): `public` for the public AWS bucket, or an `s3://`, `gs://`, `http(s)://` or `file://` URL of a Galexie bucket. See [Data lake](#data-lake) |
+| `TIDE_BACKFILL_BATCH_SIZE` | 64 | Ledgers per backfill page (one commit) |
+| `TIDE_BACKFILL_METRICS_ADDR` | `0.0.0.0:9103` | Backfill runner Prometheus endpoint |
 | `TIDE_METRICS_ADDR` | `0.0.0.0:9100` | Ingester Prometheus endpoint, `/metrics` |
 | `TIDE_API_ADDR` | `0.0.0.0:8080` | API listen address |
 | `TIDE_API_TOKENS` | (unset) | Comma-separated bearer tokens for `/v1`. Unset means no authentication (logged as a warning) |
@@ -96,7 +100,11 @@ Ingest metrics are labelled by `network`.
 | `tide_ingest_lag_seconds` | Seconds since the last committed ledger closed |
 | `tide_ingest_stalled` | 1 when the cursor has fallen behind RPC retention |
 | `tide_ingest_ledgers_total`, `tide_ingest_events_total` | Ledgers and events committed |
-| `tide_ingest_errors_total{kind}` | Failed steps. `kind` is one of `rpc`, `store`, `continuity`, `behind_retention`, `rpc_behind_cursor` |
+| `tide_ingest_errors_total{kind}` | Failed steps. `kind` is one of `rpc`, `store`, `continuity`, `behind_retention`, `rpc_behind_cursor`, `lake`, `not_in_lake` |
+| `tide_ingest_lake_ledgers_total` | Ledgers live ingestion read from the data lake |
+| `tide_backfill_ledgers_total`, `tide_backfill_events_total` | Ledgers read and events found by backfill jobs |
+| `tide_backfill_errors_total` | Failed backfill steps (retried with backoff) |
+| `tide_backfill_jobs{status}` | Jobs `pending`, `running` or `failed` (not labelled by network) |
 | `tide_http_requests_total{method,route,status}` | API requests (not labelled by network) |
 | `tide_http_request_seconds{method,route}` | API time to response headers |
 | `tide_webhook_enqueued_total` | Deliveries queued by the ingester |
@@ -111,7 +119,8 @@ Ingest metrics are labelled by `network`.
 |---|---|
 | RPC down or timing out | Retries with exponential backoff and jitter (capped at 60 s). The cursor does not move. |
 | Ledger fails a hash, chaining or sequence check | Rejects the page, logs it, counts it as `continuity` and retries. |
-| Cursor older than RPC retention | Raises the `behind_retention` error and sets `tide_ingest_stalled=1`. It never skips ahead. The data lake backfill in phase (e) fills these gaps automatically. |
+| Cursor older than RPC retention | With a data lake: reads the missing ledgers from the lake, with the same checks, and switches back to RPC once inside its window. Without one: raises the `behind_retention` error and sets `tide_ingest_stalled=1`. It never skips ahead. |
+| Data lake does not have the next ledger yet, while RPC no longer has it | Raises `not_in_lake` and retries. |
 | RPC's latest ledger is behind the cursor (lagging RPC or a testnet reset) | Raises the `rpc_behind_cursor` error and retries. |
 | RPC serves a different network | Fatal at startup. |
 | Two ingesters on one network | The cursor update only succeeds if the cursor still has the value this ingester last read, so only one ingester can advance it. |
@@ -167,7 +176,7 @@ After that, Tide follows changes in the ledger metadata rather than polling:
 Within a transaction, an operation's events are decoded before its state changes apply. So events emitted by an `upgrade` call still decode with the old code, and later operations use the new code. Each event stores the `wasm_hash` it was decoded with. Each contract's executable history is in `contract_executables`, marked as read from current RPC state (`rpc`) or from ledger metadata (`ledger`).
 
 **Known limits:**
-- **Starting in the past:** a contract's first executable comes from *current* RPC state. If Tide starts from a past ledger and the contract was upgraded in between, events before that upgrade decode with the newer spec. Usually that means a spec mismatch and a fallback to `token` or `generic`. Phase (e) backfill will resolve history from the ledgers themselves.
+- **Starting live ingestion in the past:** a contract's first executable comes from *current* RPC state. If live ingestion starts from a past ledger and the contract was upgraded in between, events before that upgrade decode with the newer spec. Usually that means a spec mismatch and a fallback to `token` or `generic`. To index history, use a [backfill job](#backfill) instead: it works out past executables from the ledgers themselves.
 - **Switching to an external reference mid-page:** if a contract switches to a CAP-85 reference, writes to that reference's tag in the same page are missed. Its value is read from RPC instead.
 - **Missing code:** WASM that RPC no longer has (for example, archived) and that isn't in the page means generic decoding for that code, logged as a warning.
 
@@ -204,7 +213,7 @@ An event's position is `(ledger, tx_index, event_index)`. Event indexes are coun
 |---|---|
 | `GET /health` | Database reachability, each network's last ledger and lag, and the webhook queue depth. Returns 503 if Postgres is unreachable. No auth |
 | `GET /openapi.json` | OpenAPI 3.1 document (also `tide openapi`). No auth |
-| `POST /v1/contracts` | Register a contract, or replace its topic filters. Returns 201 if new, 200 if it already existed |
+| `POST /v1/contracts` | Register a contract, or replace its topic filters. Returns 201 if new, 200 if it already existed. With `start_ledger`, also queues a backfill job (its id is returned as `backfill_job`) |
 | `GET /v1/contracts` | List registered contracts and the code they run |
 | `GET`, `DELETE /v1/contracts/{network}/{contract_id}` | Get one, or unregister it (stored events are kept) |
 | `GET /v1/contracts/{network}/{contract_id}/spec` | Decoded spec, its event names, and the executable history |
@@ -212,6 +221,7 @@ An event's position is `(ledger, tx_index, event_index)`. Event indexes are coun
 | `GET /v1/events` | Query stored events, paginated |
 | `GET /v1/events/stream` | Live events as Server-Sent Events |
 | `/v1/webhooks…` | Webhook subscriptions, delivery log, dead letters and replay (see [Webhooks](#webhooks)) |
+| `/v1/backfills…` | Backfill jobs (see [Backfill](#backfill)) |
 
 Requests under `/v1` need `Authorization: Bearer <token>` when `TIDE_API_TOKENS` is set. Errors are JSON: `{"error": {"code": "bad_request", "message": "..."}}`.
 
@@ -263,7 +273,7 @@ Pagination is keyset-based, on `(ledger, tx_index, event_index)`. Pages stay sta
 - **Starting point.** By default the stream starts with events stored after you connect. To start after a known event, pass `after=<id>` or the `Last-Event-ID` header (the header wins).
 - **Resuming.** Browsers' `EventSource` resends `Last-Event-ID` when it reconnects, so a dropped connection resumes with no gap and no repeats. If the resume point is old, the stream replays stored history first, in order, then continues live.
 - **How it is fed.** The ingester sends a Postgres `NOTIFY` when it commits a page, and each stream then reads from the database. Streams also re-check every `TIDE_STREAM_POLL_MS`, so a lost notification only delays events. Any number of API replicas can serve streams.
-- **Ordering.** Events arrive in id order. This relies on one ingester per network committing ledgers in sequence, which the cursor guard enforces. Events written later for older ledgers, such as by the phase (e) backfill, will not appear on a stream that has already passed them. Query for them instead.
+- **Ordering.** Events arrive in id order. This relies on one ingester per network committing ledgers in sequence, which the cursor guard enforces. Events written later for older ledgers, such as by a [backfill job](#backfill), will not appear on a stream that has already passed them. Query for them instead.
 
 The OpenAPI document describes the stream's data as an `EventDto`. OpenAPI 3.1 has no way to describe the individual messages in an event stream.
 
@@ -343,6 +353,64 @@ Secrets are stored encrypted with ChaCha20-Poly1305 under `TIDE_SECRET_KEY`. Rot
 - **Waking.** The worker wakes on the ingester's `NOTIFY`, and polls every second for retries that are due.
 - **Endpoint safety.** With `TIDE_WEBHOOK_BLOCK_PRIVATE`, URLs are checked when they are saved and again at every connection, after DNS resolution, so a host name that later resolves to an internal address is still refused.
 
+## Backfill
+
+RPC keeps about 7 days of ledgers. Older history comes from the **Stellar ledger data lake**, the `LedgerCloseMeta` files Galexie writes to object storage.
+
+### Data lake
+
+Set `TIDE_<NETWORK>_DATALAKE_URL` for each network:
+
+- `public` is the public AWS bucket `s3://aws-public-blockchain/v1.1/stellar/ledgers/{pubnet,testnet}`, read without credentials. Testnet is stored in one folder per network reset (`testnet/2025-12-18/`, …); Tide uses the newest one, which is the current testnet.
+- Your own Galexie bucket: `s3://bucket/prefix`, `gs://bucket/prefix`, `https://host/prefix` or `file:///path`. S3 and GCS use the standard credentials (`AWS_ACCESS_KEY_ID`/`AWS_REGION`…, `GOOGLE_APPLICATION_CREDENTIALS`…) when set, and unsigned requests otherwise.
+
+Tide reads the lake's `.config.json` and refuses a lake whose network passphrase is not the network's. It supports any `ledgersPerBatch` and `batchesPerPartition`. Objects are found by key, `{FFFFFFFF-start:08X}--{start}[-{end}].xdr.zst` under partition folders, and each is a zstd-compressed `LedgerCloseMetaBatch`. Lake content is treated as untrusted, exactly like RPC: header hashes are recomputed and every ledger must chain to the one before it. On real testnet ledgers, a backfill from the public lake matched RPC `getEvents` event for event.
+
+The data lake is used in two places:
+
+- **Live ingestion** reads from the lake whenever its cursor is older than RPC's oldest ledger (after downtime, or when `TIDE_*_START_LEDGER` is in the past). It goes back to RPC once it is `retention_margin` (120) ledgers inside the RPC window. These ledgers go through the normal pipeline: chained to the cursor, delivered to webhooks and streams, in order. Nothing is skipped: if the lake does not have a ledger yet, ingestion waits.
+- **Backfill jobs** read one contract's history (below). Without a lake, jobs can still use RPC for ranges inside its retention window.
+
+### Jobs
+
+A backfill job indexes one registered contract's events over a ledger range. Jobs are created:
+
+- by registering with a start ledger: `POST /v1/contracts` with `"start_ledger": N` (and optionally `"backfill_webhooks": true`);
+- with `POST /v1/backfills` `{"network", "contract_id", "from_ledger", "to_ledger"?, "deliver_webhooks"?}`;
+- from the CLI: `tide backfill add testnet C… --from N [--to M] [--webhooks]`.
+
+Without `to_ledger`, a job ends just before **`live_from`**, the first ledger live ingestion read with the contract registered. Tide records `live_from` in the same transaction as that page. So backfill and live ingestion meet exactly, with no gap and no overlap, even when a page was already in flight at registration. The job waits until live ingestion has picked the contract up.
+
+`tide backfill run` runs the jobs; any number of runners can share the queue (each job is leased to one runner at a time). Other commands: `tide backfill list`, `cancel <id>`, `retry <id>`.
+
+| Method and path | Purpose |
+|---|---|
+| `POST /v1/backfills` | Queue a job for a registered contract |
+| `GET /v1/backfills?network=&before=&limit=` | Jobs, newest first |
+| `GET /v1/backfills/{id}` | A job: status, `next_ledger`, `progress`, `events_stored`, last `error` |
+| `DELETE /v1/backfills/{id}` | Cancel; pages already stored are kept |
+| `POST /v1/backfills/{id}/retry` | Resume a failed or cancelled job where it stopped |
+
+**How a job decodes history.** A job walks its range from the newest ledger down, one page (`TIDE_BACKFILL_BATCH_SIZE` ledgers) at a time.
+
+- The contract's executable at the top of the range is known from its recorded history.
+- Each upgrade in the ledger metadata carries the previous instance (its `State` pre-image). Walking back through those gives the code in effect at the start of each page. The page is then decoded forwards, so every event uses the code that emitted it, even across upgrades Tide never saw live.
+- Upgrades found this way are added to the contract's executable history with source `backfill`. The current executable is not changed.
+- Code uploaded inside the range is found after the later events that needed it, because pages run newest first. So when a job finishes, it re-decodes the range's events whose code now has a spec with events.
+
+**Guarantees.**
+
+- **Resuming.** Each page commits with the job's progress and executable state, so a job resumes where it stopped after a crash, a restart or a retry.
+- **Idempotent.** Events already stored are left as they are, and a repeated job stores nothing new.
+- **Failures.** A failed step is retried with backoff (5 s doubling, up to 10 minutes). After 10 consecutive failures the job is `failed` with its error, and `POST …/retry` resumes it.
+- **Webhooks are opt-in per job.** With `deliver_webhooks`, the job's events are queued for the contract's active subscriptions when the job finishes. This is one transaction, so they go out in event order among themselves. They arrive after newer live events that were already delivered, and events already queued are not queued twice. Without it, backfilled events are only stored and queryable.
+- **Streams** don't replay backfilled events (see [Live stream](#live-stream)).
+
+**Known limits.**
+
+- **Chain anchoring.** A job checks that its ledgers chain to each other. Their link to the live chain isn't checked, because Tide stores only the cursor's hash. Gap filling during live ingestion *is* chained to the cursor.
+- **Code that can't be found.** Code archived on RPC and not uploaded inside the range can't be found, and its events decode as `token` or `generic`.
+
 ## Storage
 
 `events` is range-partitioned on `ledger`, with 1,000,000 ledgers per partition (about two months). Partitions are created on demand, in the same transaction as the first insert into them.
@@ -357,6 +425,9 @@ cargo clippy --workspace --all-targets -- -D warnings   # unwrap/expect/panic ar
 Tests include:
 - two real testnet ledgers (`crates/ingest/tests/data`), cross-checked event for event against RPC `getEvents`;
 - API tests over real HTTP: auth, registration, pagination walks, filters, SSE tail, resume and polling fallback, and the webhook lifecycle;
+- data lake reads from local Galexie-layout directories (partitions, multi-ledger batches, newest testnet folder, wrong network); live ingestion filling a retention gap from the lake, then switching back to RPC;
+- backfill jobs: an upgrade never seen live is decoded correctly on both sides (even mid-transaction) across pages; `live_from` hand-off; opt-in webhooks queued in order; idempotent re-runs; RPC-only ranges and failure reporting;
+- `cargo test -p tide-ingest --test public_lake -- --ignored` reads the public testnet lake and checks it against RPC (needs network access);
 - webhook delivery against mock endpoints: ordering and signatures, retries with backoff, dead letters and replay, disabling, graceful shutdown, two workers on one queue, and private address blocking;
 - fake-RPC tests for restart and resume, a forked chain, a gap behind retention, wrong-network detection, and cancellation;
 - two real soroban-sdk contracts (`testdata/contracts`): v1 has typed events and v2 changes them. The emitted events and WASMs are checked in under `crates/decode/tests/data`. They test spec decoding (nested structs, unions, enums, u128/i128/u256 limits, sparse maps) and an upgrade in the middle of a transaction, end to end through Postgres.

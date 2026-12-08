@@ -109,8 +109,10 @@ impl Resolver {
         hash: &[u8; 32],
         uploads: &HashMap<[u8; 32], Vec<u8>>,
     ) -> Result<Option<Arc<ContractSpec>>, IngestError> {
+        // A cached miss is retried when this page uploads the code.
         if let Ok(cache) = self.specs.lock()
             && let Some(hit) = cache.get(hash)
+            && (hit.is_some() || !uploads.contains_key(hash))
         {
             return Ok(hit.clone());
         }

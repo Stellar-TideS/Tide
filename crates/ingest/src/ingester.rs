@@ -2,7 +2,9 @@
 //!
 //! Every page is validated, then its events and the new cursor are committed in one
 //! transaction. On any error the cursor stays put and the page is retried, so a
-//! restart or an outage never skips a ledger.
+//! restart or an outage never skips a ledger. When the cursor is older than the RPC's
+//! retention window and a data lake is configured, ledgers are read from the lake
+//! with the same checks until the cursor is back inside the window.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,7 +18,8 @@ use tide_store::{Cursor, ExecutableChange, Store, StoreError, WatchedContract};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-use crate::ledger::{LedgerError, process_page};
+use crate::datalake::{DataLake, LakeError};
+use crate::ledger::{LedgerError, ParsedLedger, process_metas, process_page};
 use crate::pipeline::{ExecState, decode_page, needed_hashes, unresolved_refs};
 use crate::resolver::Resolver;
 use crate::rpc::{RpcClient, RpcError};
@@ -31,6 +34,11 @@ pub struct IngesterConfig {
     /// First ledger when no cursor exists; defaults to the RPC's latest ledger.
     pub start_ledger: Option<u32>,
     pub max_backoff: Duration,
+    /// Ledgers per page read from the data lake.
+    pub lake_batch_size: u32,
+    /// Switch back to RPC only this many ledgers past its oldest, so retention moving
+    /// on does not race the switch.
+    pub retention_margin: u32,
 }
 
 impl IngesterConfig {
@@ -41,6 +49,8 @@ impl IngesterConfig {
             poll_interval: Duration::from_secs(2),
             start_ledger: None,
             max_backoff: Duration::from_secs(60),
+            lake_batch_size: 64,
+            retention_margin: 120,
         }
     }
 }
@@ -53,6 +63,10 @@ pub enum IngestError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Ledger(#[from] LedgerError),
+    #[error(transparent)]
+    Lake(#[from] LakeError),
+    #[error("ledger {ledger} is older than RPC retention and not in the data lake")]
+    NotInLake { ledger: u32 },
     #[error("RPC {url} serves {got:?}, expected {expected:?}")]
     WrongNetwork {
         url: String,
@@ -84,6 +98,8 @@ impl IngestError {
             IngestError::Rpc(_) => "rpc",
             IngestError::Store(_) => "store",
             IngestError::Ledger(_) => "continuity",
+            IngestError::Lake(_) => "lake",
+            IngestError::NotInLake { .. } => "not_in_lake",
             IngestError::WrongNetwork { .. } => "wrong_network",
             IngestError::BehindRetention { .. } => "behind_retention",
             IngestError::RpcBehindCursor { .. } => "rpc_behind_cursor",
@@ -106,10 +122,12 @@ pub struct Ingester {
     rpc: Arc<RpcClient>,
     store: Arc<Store>,
     resolver: Resolver,
+    lake: Option<Arc<DataLake>>,
     cursor: Option<Cursor>,
     cursor_loaded: bool,
     network_verified: bool,
     known_latest: Option<u32>,
+    known_oldest: Option<u32>,
 }
 
 impl Ingester {
@@ -119,11 +137,19 @@ impl Ingester {
             resolver: Resolver::new(rpc.clone(), store.clone()),
             rpc,
             store,
+            lake: None,
             cursor: None,
             cursor_loaded: false,
             network_verified: false,
             known_latest: None,
+            known_oldest: None,
         }
+    }
+
+    /// Reads ledgers older than RPC retention from this data lake.
+    pub fn with_lake(mut self, lake: Arc<DataLake>) -> Self {
+        self.lake = Some(lake);
+        self
     }
 
     pub fn cursor(&self) -> Option<&Cursor> {
@@ -205,23 +231,32 @@ impl Ingester {
             }
         }
 
-        let page = match self.rpc.get_ledgers(start, self.cfg.batch_size).await {
-            Ok(p) => p,
-            Err(e @ RpcError::Rpc { .. }) => return self.classify(start, e).await,
-            Err(e) => return Err(e.into()),
+        let from_lake = self.lake.is_some()
+            && self
+                .known_oldest
+                .is_some_and(|o| start < o.saturating_add(self.cfg.retention_margin));
+        let fetched = if from_lake {
+            match self.lake_page(start).await? {
+                Some(metas) => Fetched::Lake(metas),
+                None if self.known_oldest.is_some_and(|o| start >= o) => {
+                    self.rpc_page(start).await?
+                }
+                None => return Err(IngestError::NotInLake { ledger: start }),
+            }
+        } else {
+            self.rpc_page(start).await?
         };
-        self.set_latest(page.latest_ledger);
-        if page.ledgers.is_empty() {
-            self.check_not_ahead(page.latest_ledger)?;
-            return Ok(Step::CaughtUp);
+        if let Fetched::Step(step) = fetched {
+            return Ok(step);
         }
-
         let watched = self.resolve_new_contracts().await?;
         let mut state = ExecState::from_watched(&watched);
         let watch = state.watch_set(&watched);
         let prev = self.cursor.clone();
-        let ledgers = tokio::task::spawn_blocking(move || {
-            process_page(prev.as_ref(), start, &page.ledgers, &watch)
+        let ledgers: Vec<ParsedLedger> = tokio::task::spawn_blocking(move || match fetched {
+            Fetched::Rpc(l) => process_page(prev.as_ref(), start, &l, &watch),
+            Fetched::Lake(m) => process_metas(prev.as_ref(), start, &m, &watch),
+            Fetched::Step(_) => Ok(Vec::new()),
         })
         .await
         .map_err(|e| IngestError::Task(e.to_string()))??;
@@ -252,9 +287,17 @@ impl Ingester {
                   wasm = ?c.executable.wasm_hash().map(hex::encode), "contract executable changed");
         }
 
+        let contracts: Vec<_> = watched.iter().map(|w| w.contract.clone()).collect();
         let queued = match self
             .store
-            .commit_page(net, self.cursor.as_ref(), &next, &events, &changes)
+            .commit_page(
+                net,
+                self.cursor.as_ref(),
+                &next,
+                (start, &contracts),
+                &events,
+                &changes,
+            )
             .await
         {
             Ok(q) => q,
@@ -275,6 +318,40 @@ impl Ingester {
         gauge!("tide_ingest_stalled", "network" => label).set(0.0);
         self.cursor = Some(next);
         Ok(Step::Progress(count))
+    }
+
+    async fn rpc_page(&mut self, start: u32) -> Result<Fetched, IngestError> {
+        let page = match self.rpc.get_ledgers(start, self.cfg.batch_size).await {
+            Ok(p) => p,
+            Err(e @ RpcError::Rpc { .. }) => {
+                return Ok(Fetched::Step(self.classify(start, e).await?));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.set_latest(page.latest_ledger);
+        self.known_oldest = Some(page.oldest_ledger);
+        if page.ledgers.is_empty() {
+            self.check_not_ahead(page.latest_ledger)?;
+            return Ok(Fetched::Step(Step::CaughtUp));
+        }
+        Ok(Fetched::Rpc(page.ledgers))
+    }
+
+    /// Ledgers from the data lake, or `None` if it does not have `start` yet.
+    async fn lake_page(
+        &self,
+        start: u32,
+    ) -> Result<Option<Vec<stellar_xdr::LedgerCloseMeta>>, IngestError> {
+        let Some(lake) = &self.lake else {
+            return Ok(None);
+        };
+        let metas = lake.get_ledgers(start, self.cfg.lake_batch_size).await?;
+        if metas.is_empty() {
+            return Ok(None);
+        }
+        counter!("tide_ingest_lake_ledgers_total", "network" => self.cfg.network.as_str())
+            .increment(metas.len() as u64);
+        Ok(Some(metas))
     }
 
     /// Loads watched contracts and resolves the executable of any registered since last step.
@@ -327,7 +404,13 @@ impl Ingester {
     async fn classify(&mut self, start: u32, err: RpcError) -> Result<Step, IngestError> {
         let health = self.rpc.get_health().await?;
         self.set_latest(health.latest_ledger);
+        self.known_oldest = Some(health.oldest_ledger);
         if start < health.oldest_ledger {
+            if self.lake.is_some() {
+                info!(network = %self.cfg.network, next = start, oldest = health.oldest_ledger,
+                      "behind RPC retention; reading from the data lake");
+                return Ok(Step::Progress(0));
+            }
             gauge!("tide_ingest_stalled", "network" => self.cfg.network.as_str()).set(1.0);
             return Err(IngestError::BehindRetention {
                 next: start,
@@ -344,6 +427,7 @@ impl Ingester {
     async fn refresh_latest(&mut self) -> Result<u32, IngestError> {
         let health = self.rpc.get_health().await?;
         self.set_latest(health.latest_ledger);
+        self.known_oldest = Some(health.oldest_ledger);
         Ok(health.latest_ledger)
     }
 
@@ -376,6 +460,13 @@ impl Ingester {
                 .set(f64::from(latest.saturating_sub(c.ledger)));
         }
     }
+}
+
+/// Where a page came from, or why there is none.
+enum Fetched {
+    Step(Step),
+    Rpc(Vec<crate::rpc::LedgerInfo>),
+    Lake(Vec<stellar_xdr::LedgerCloseMeta>),
 }
 
 /// Exponential backoff from 500 ms with jitter in [50%, 100%].

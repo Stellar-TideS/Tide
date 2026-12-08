@@ -54,63 +54,7 @@ impl EventQuery {
 
 impl Store {
     pub async fn query_events(&self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
-        let mut b: QueryBuilder<Postgres> = QueryBuilder::new(
-            "SELECT network, ledger, tx_index, event_index, op_index, stage, contract_id,
-                    tx_hash, tx_successful, close_time, event_type, name, topics, data,
-                    decode_mode, fields, spec_event, wasm_hash, ",
-        );
-        b.push(if q.include_xdr {
-            "event_xdr"
-        } else {
-            "NULL::bytea AS event_xdr"
-        });
-        b.push(" FROM events WHERE network = ");
-        b.push_bind(q.network.as_str());
-        if let Some(c) = &q.contract {
-            b.push(" AND contract_id = ")
-                .push_bind(c.as_str().to_owned());
-        }
-        if let Some(n) = &q.name {
-            b.push(" AND name = ").push_bind(n.clone());
-        }
-        for (i, t) in q.topics.iter().enumerate() {
-            if let Some(t) = t {
-                // `i` is a loop index, never user input.
-                b.push(format_args!(" AND topics -> {i} = "))
-                    .push_bind(t.clone());
-            }
-        }
-        if let Some(l) = q.from_ledger {
-            b.push(" AND ledger >= ").push_bind(i64::from(l));
-        }
-        if let Some(l) = q.to_ledger {
-            b.push(" AND ledger <= ").push_bind(i64::from(l));
-        }
-        if let Some(t) = q.from_time {
-            b.push(" AND close_time >= ").push_bind(t);
-        }
-        if let Some(t) = q.to_time {
-            b.push(" AND close_time <= ").push_bind(t);
-        }
-        let (cmp, dir) = match q.order {
-            Order::Asc => (">", "ASC"),
-            Order::Desc => ("<", "DESC"),
-        };
-        if let Some(p) = q.after {
-            b.push(format_args!(" AND (ledger, tx_index, event_index) {cmp} ("))
-                .push_bind(i64::from(p.ledger))
-                .push(", ")
-                .push_bind(i32::try_from(p.tx_index).unwrap_or(i32::MAX))
-                .push(", ")
-                .push_bind(i32::try_from(p.event_index).unwrap_or(i32::MAX))
-                .push(")");
-        }
-        b.push(format_args!(
-            " ORDER BY ledger {dir}, tx_index {dir}, event_index {dir} LIMIT "
-        ))
-        .push_bind(i64::from(q.limit));
-        let rows = b.build().fetch_all(self.pool()).await?;
-        rows.iter().map(stored_event).collect()
+        query_events_in(self.pool(), q).await
     }
 
     /// Position of the newest stored event on a network.
@@ -126,4 +70,68 @@ impl Store {
             .first()
             .map(StoredEvent::position))
     }
+}
+
+/// Runs an event query on any connection or transaction.
+pub(crate) async fn query_events_in<'e, E>(exec: E, q: &EventQuery) -> Result<Vec<StoredEvent>>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let mut b: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT network, ledger, tx_index, event_index, op_index, stage, contract_id,
+                tx_hash, tx_successful, close_time, event_type, name, topics, data,
+                decode_mode, fields, spec_event, wasm_hash, ",
+    );
+    b.push(if q.include_xdr {
+        "event_xdr"
+    } else {
+        "NULL::bytea AS event_xdr"
+    });
+    b.push(" FROM events WHERE network = ");
+    b.push_bind(q.network.as_str());
+    if let Some(c) = &q.contract {
+        b.push(" AND contract_id = ")
+            .push_bind(c.as_str().to_owned());
+    }
+    if let Some(n) = &q.name {
+        b.push(" AND name = ").push_bind(n.clone());
+    }
+    for (i, t) in q.topics.iter().enumerate() {
+        if let Some(t) = t {
+            // `i` is a loop index, never user input.
+            b.push(format_args!(" AND topics -> {i} = "))
+                .push_bind(t.clone());
+        }
+    }
+    if let Some(l) = q.from_ledger {
+        b.push(" AND ledger >= ").push_bind(i64::from(l));
+    }
+    if let Some(l) = q.to_ledger {
+        b.push(" AND ledger <= ").push_bind(i64::from(l));
+    }
+    if let Some(t) = q.from_time {
+        b.push(" AND close_time >= ").push_bind(t);
+    }
+    if let Some(t) = q.to_time {
+        b.push(" AND close_time <= ").push_bind(t);
+    }
+    let (cmp, dir) = match q.order {
+        Order::Asc => (">", "ASC"),
+        Order::Desc => ("<", "DESC"),
+    };
+    if let Some(p) = q.after {
+        b.push(format_args!(" AND (ledger, tx_index, event_index) {cmp} ("))
+            .push_bind(i64::from(p.ledger))
+            .push(", ")
+            .push_bind(i32::try_from(p.tx_index).unwrap_or(i32::MAX))
+            .push(", ")
+            .push_bind(i32::try_from(p.event_index).unwrap_or(i32::MAX))
+            .push(")");
+    }
+    b.push(format_args!(
+        " ORDER BY ledger {dir}, tx_index {dir}, event_index {dir} LIMIT "
+    ))
+    .push_bind(i64::from(q.limit));
+    let rows = b.build().fetch_all(exec).await?;
+    rows.iter().map(stored_event).collect()
 }

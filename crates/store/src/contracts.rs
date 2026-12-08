@@ -162,10 +162,42 @@ pub(crate) async fn record_executable(
     .bind(i64::from(c.ledger))
     .execute(&mut **tx)
     .await?;
+    insert_history(tx, network, c, source, false).await
+}
+
+/// Appends a change to the history without touching the current executable; skips it if
+/// the same change at the same ledger is already recorded.
+pub(crate) async fn record_history(
+    tx: &mut Transaction<'_, Postgres>,
+    network: Network,
+    c: &ExecutableChange,
+    source: &str,
+) -> Result<()> {
+    insert_history(tx, network, c, source, true).await
+}
+
+async fn insert_history(
+    tx: &mut Transaction<'_, Postgres>,
+    network: Network,
+    c: &ExecutableChange,
+    source: &str,
+    dedupe: bool,
+) -> Result<()> {
+    let (owner, tag) = match &c.executable {
+        Executable::ExternalRef { owner, tag, .. } => (Some(owner.as_str()), Some(tag.as_str())),
+        _ => (None, None),
+    };
+    let hash = c.executable.wasm_hash().map(|h| h.to_vec());
     sqlx::query(
         "INSERT INTO contract_executables
             (network, contract_id, ledger, kind, wasm_hash, external_owner, external_tag, source)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8
+         WHERE NOT $9 OR NOT EXISTS (
+            SELECT 1 FROM contract_executables
+            WHERE network = $1 AND contract_id = $2 AND ledger = $3 AND kind = $4
+              AND wasm_hash IS NOT DISTINCT FROM $5
+              AND external_owner IS NOT DISTINCT FROM $6
+              AND external_tag IS NOT DISTINCT FROM $7)",
     )
     .bind(network.as_str())
     .bind(c.contract.as_str())
@@ -175,6 +207,7 @@ pub(crate) async fn record_executable(
     .bind(owner)
     .bind(tag)
     .bind(source)
+    .bind(dedupe)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -193,7 +226,7 @@ fn watched(r: &PgRow) -> Result<WatchedContract> {
     })
 }
 
-fn executable(r: &PgRow) -> Result<Option<Executable>> {
+pub(crate) fn executable(r: &PgRow) -> Result<Option<Executable>> {
     let kind: Option<String> = r.try_get("executable_kind")?;
     let hash: Option<Vec<u8>> = r.try_get("wasm_hash")?;
     let hash: Option<[u8; 32]> = hash

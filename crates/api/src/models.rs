@@ -50,6 +50,9 @@ pub struct ContractDto {
     /// Topic filters; empty means every event is indexed.
     #[schema(value_type = Vec<Vec<Object>>)]
     pub topic_filters: Value,
+    /// Backfill job queued by this registration (`start_ledger`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_job: Option<i64>,
 }
 
 impl ContractDto {
@@ -60,6 +63,7 @@ impl ContractDto {
             executable: w.executable.as_ref().map(ExecutableDto::from),
             executable_ledger: w.executable_ledger,
             topic_filters: serde_json::to_value(&w.topic_filters).unwrap_or(Value::Null),
+            backfill_job: None,
         }
     }
 }
@@ -76,6 +80,12 @@ pub struct RegisterContract {
     #[serde(default)]
     #[schema(value_type = Vec<Vec<Object>>)]
     pub topic_filters: Vec<tide_core::TopicFilter>,
+    /// Also index past events from this ledger on: queues a backfill job that ends just
+    /// before the first ledger live ingestion reads for the contract.
+    pub start_ledger: Option<u32>,
+    /// Send the backfilled events to webhooks too. Default false.
+    #[serde(default)]
+    pub backfill_webhooks: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -124,6 +134,14 @@ pub struct Health {
     pub database: bool,
     pub networks: Vec<NetworkHealth>,
     pub webhook_queue: WebhookQueue,
+    pub backfill_jobs: BackfillCounts,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize, ToSchema)]
+pub struct BackfillCounts {
+    pub pending: i64,
+    pub running: i64,
+    pub failed: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]

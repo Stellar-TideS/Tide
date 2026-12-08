@@ -51,10 +51,28 @@ pub async fn register(
         f.validate()
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
     }
+    if req.start_ledger == Some(0) {
+        return Err(ApiError::BadRequest("start_ledger must be positive".into()));
+    }
     let created = st
         .store
         .register_contract(network, &contract, &req.topic_filters)
         .await?;
+    let backfill_job = match req.start_ledger {
+        Some(from) => Some(
+            st.store
+                .create_backfill(&tide_store::NewBackfill {
+                    network,
+                    contract: contract.clone(),
+                    from_ledger: from,
+                    to_ledger: None,
+                    deliver_webhooks: req.backfill_webhooks,
+                })
+                .await?
+                .id,
+        ),
+        None => None,
+    };
     let w = st
         .store
         .contract(network, &contract)
@@ -65,7 +83,9 @@ pub async fn register(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(ContractDto::new(network, &w))))
+    let mut dto = ContractDto::new(network, &w);
+    dto.backfill_job = backfill_job;
+    Ok((status, Json(dto)))
 }
 
 /// List registered contracts.

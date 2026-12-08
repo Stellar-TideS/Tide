@@ -96,7 +96,7 @@ impl Env {
                 .collect();
             let next = cursor(l);
             self.store
-                .commit_page(Network::Testnet, prev.as_ref(), &next, &evs, &[])
+                .commit_page(Network::Testnet, prev.as_ref(), &next, (1, &[]), &evs, &[])
                 .await
                 .unwrap();
             prev = Some(next);

@@ -9,7 +9,7 @@ use tide_core::{ContractAddress, Executable, TopicFilter};
 use tide_decode::{ContractSpec, decode};
 use tide_store::{ExecutableChange, NewEvent, WatchedContract};
 
-use crate::ledger::{Item, LedgerError, ParsedLedger, WatchSet, XDR_DEPTH_LIMIT, lossy};
+use crate::ledger::{Before, Item, LedgerError, ParsedLedger, WatchSet, XDR_DEPTH_LIMIT, lossy};
 
 /// Current executables of watched contracts and the CAP-85 tag values they use.
 #[derive(Debug, Clone, Default)]
@@ -35,6 +35,94 @@ impl ExecState {
             s.contracts.insert(*w.contract.bytes(), exec.clone());
         }
         s
+    }
+
+    /// The executable an instance names, resolving a CAP-85 reference from known tags.
+    fn executable(&mut self, e: &ContractExecutable) -> Executable {
+        match e {
+            ContractExecutable::Wasm(h) => Executable::Wasm { hash: h.0 },
+            ContractExecutable::StellarAsset => Executable::StellarAsset,
+            ContractExecutable::ExternalRef(r) => {
+                let key = (r.executable_owner.to_string(), lossy(r.tag.as_slice()));
+                let hash = self.tags.get(&key).copied().flatten();
+                self.tags.entry(key.clone()).or_insert(hash);
+                Executable::ExternalRef {
+                    owner: key.0,
+                    tag: key.1,
+                    hash,
+                }
+            }
+        }
+    }
+
+    /// Points contracts that run `owner`'s `tag` at `hash`; returns them, sorted.
+    fn repoint(
+        &mut self,
+        owner: &str,
+        tag: &str,
+        hash: Option<[u8; 32]>,
+    ) -> Vec<([u8; 32], Executable)> {
+        let mut affected: Vec<([u8; 32], Executable)> = Vec::new();
+        for (c, e) in &self.contracts {
+            if let Executable::ExternalRef {
+                owner: o, tag: t, ..
+            } = e
+                && o == owner
+                && t == tag
+            {
+                affected.push((
+                    *c,
+                    Executable::ExternalRef {
+                        owner: o.clone(),
+                        tag: t.clone(),
+                        hash,
+                    },
+                ));
+            }
+        }
+        affected.sort_by_key(|(c, _)| *c);
+        for (c, e) in &affected {
+            self.contracts.insert(*c, e.clone());
+        }
+        affected
+    }
+
+    /// Turns the state after `ledgers` into the state before them, using the pre-images
+    /// of instance and tag writes. A write without a pre-image leaves the value as is.
+    pub fn rewind(&mut self, ledgers: &[ParsedLedger]) {
+        let items: Vec<&Item> = ledgers.iter().flat_map(|l| &l.items).collect();
+        for item in items.into_iter().rev() {
+            match item {
+                Item::Instance {
+                    contract,
+                    before: Before::Value(e),
+                    ..
+                } => {
+                    let exec = self.executable(e);
+                    self.contracts.insert(*contract, exec);
+                }
+                Item::Instance {
+                    contract,
+                    before: Before::Absent,
+                    ..
+                } => {
+                    // Not deployed yet: it cannot have emitted earlier events.
+                    self.contracts.insert(*contract, Executable::Missing);
+                }
+                Item::TagValue {
+                    owner, tag, before, ..
+                } => {
+                    let h = match before {
+                        Before::Value(h) => *h,
+                        Before::Absent => None,
+                        Before::Unknown => continue,
+                    };
+                    self.tags.insert((owner.clone(), tag.clone()), h);
+                    self.repoint(owner, tag, h);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn watch_set(&self, watched: &[WatchedContract]) -> WatchSet {
@@ -144,21 +232,9 @@ pub fn decode_page(
                 Item::Instance {
                     contract,
                     executable,
+                    ..
                 } => {
-                    let exec = match executable {
-                        ContractExecutable::Wasm(h) => Executable::Wasm { hash: h.0 },
-                        ContractExecutable::StellarAsset => Executable::StellarAsset,
-                        ContractExecutable::ExternalRef(r) => {
-                            let key = (r.executable_owner.to_string(), lossy(r.tag.as_slice()));
-                            let hash = state.tags.get(&key).copied().flatten();
-                            state.tags.entry(key.clone()).or_insert(hash);
-                            Executable::ExternalRef {
-                                owner: key.0,
-                                tag: key.1,
-                                hash,
-                            }
-                        }
-                    };
+                    let exec = state.executable(executable);
                     // Instance writes also happen on storage updates; record real changes only.
                     if state.contracts.get(contract) != Some(&exec) {
                         state.contracts.insert(*contract, exec.clone());
@@ -169,32 +245,15 @@ pub fn decode_page(
                         });
                     }
                 }
-                Item::TagValue { owner, tag, hash } => {
+                Item::TagValue {
+                    owner, tag, hash, ..
+                } => {
                     let key = (owner.clone(), tag.clone());
                     if state.tags.get(&key) == Some(hash) {
                         continue;
                     }
                     state.tags.insert(key, *hash);
-                    let mut affected: Vec<([u8; 32], Executable)> = Vec::new();
-                    for (c, e) in &state.contracts {
-                        if let Executable::ExternalRef {
-                            owner: o, tag: t, ..
-                        } = e
-                            && o == owner
-                            && t == tag
-                        {
-                            affected.push((
-                                *c,
-                                Executable::ExternalRef {
-                                    owner: o.clone(),
-                                    tag: t.clone(),
-                                    hash: *hash,
-                                },
-                            ));
-                        }
-                    }
-                    affected.sort_by_key(|(c, _)| *c);
-                    for (c, exec) in affected {
+                    for (c, exec) in state.repoint(owner, tag, *hash) {
                         state.contracts.insert(c, exec.clone());
                         changes.push(ExecutableChange {
                             contract: ContractAddress::from_bytes(c),

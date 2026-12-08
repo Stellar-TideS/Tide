@@ -78,7 +78,7 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
     // First page creates the cursor; events span two partitions.
     let l1 = PARTITION_SIZE - 1;
     let first = cursor(l1);
-    s.commit_page(n, None, &first, &[event(l1, 0, &c)], &[])
+    s.commit_page(n, None, &first, (1, &[]), &[event(l1, 0, &c)], &[])
         .await
         .unwrap();
     assert_eq!(s.cursor(n).await.unwrap(), Some(first.clone()));
@@ -86,7 +86,7 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
     let l2 = PARTITION_SIZE;
     let second = cursor(l2);
     let page = [event(l2, 0, &c), event(l2, 1, &c)];
-    s.commit_page(n, Some(&first), &second, &page, &[])
+    s.commit_page(n, Some(&first), &second, (1, &[]), &page, &[])
         .await
         .unwrap();
 
@@ -96,6 +96,7 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
             n,
             Some(&first),
             &cursor(l2 + 1),
+            (1, &[]),
             &[event(l2 + 1, 0, &c)],
             &[],
         )
@@ -103,12 +104,15 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
         .unwrap_err();
     assert!(matches!(err, StoreError::CursorConflict { .. }));
     // A second "first" page is rejected too.
-    let err = s.commit_page(n, None, &first, &[], &[]).await.unwrap_err();
+    let err = s
+        .commit_page(n, None, &first, (1, &[]), &[], &[])
+        .await
+        .unwrap_err();
     assert!(matches!(err, StoreError::CursorConflict { .. }));
     assert_eq!(s.cursor(n).await.unwrap(), Some(second.clone()));
 
     // Duplicate events are ignored.
-    s.commit_page(n, Some(&second), &cursor(l2 + 1), &page, &[])
+    s.commit_page(n, Some(&second), &cursor(l2 + 1), (1, &[]), &page, &[])
         .await
         .unwrap();
 

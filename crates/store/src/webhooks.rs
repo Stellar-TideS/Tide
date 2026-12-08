@@ -284,6 +284,68 @@ pub(crate) async fn enqueue(
     insert_outbox(tx, &out, false).await
 }
 
+/// Queues a contract's stored events in `from..=to` for its active subscriptions, skipping
+/// ones already queued. Returns the number of deliveries queued.
+pub(crate) async fn enqueue_stored(
+    tx: &mut Transaction<'_, Postgres>,
+    network: Network,
+    contract: &ContractAddress,
+    from: u32,
+    to: u32,
+) -> Result<u64> {
+    let mut q = EventQuery {
+        contract: Some(contract.clone()),
+        from_ledger: Some(from),
+        to_ledger: Some(to),
+        order: Order::Asc,
+        limit: INSERT_CHUNK as u32,
+        ..EventQuery::new(network)
+    };
+    let subs = sqlx::query(
+        "SELECT id, topic_filters, field_filters FROM webhook_subscriptions
+         WHERE network = $1 AND contract_id = $2 AND status = 'active'",
+    )
+    .bind(network.as_str())
+    .bind(contract.as_str())
+    .fetch_all(&mut **tx)
+    .await?;
+    let corrupt = |e: serde_json::Error| StoreError::Corrupt(format!("subscription filters: {e}"));
+    let subs: Vec<SubFilters> = subs
+        .iter()
+        .map(|r| {
+            Ok((
+                r.try_get("id")?,
+                serde_json::from_value(r.try_get("topic_filters")?).map_err(corrupt)?,
+                serde_json::from_value(r.try_get("field_filters")?).map_err(corrupt)?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    if subs.is_empty() {
+        return Ok(0);
+    }
+    let mut n = 0;
+    loop {
+        let events = crate::events::query_events_in(&mut **tx, &q).await?;
+        let Some(last) = events.last() else { break };
+        q.after = Some(last.position());
+        let mut rows = Vec::new();
+        for e in &events {
+            let view = EventJson {
+                topics: &e.topics,
+                data: &e.data,
+                fields: e.fields.as_ref(),
+            };
+            for (id, tf, ff) in &subs {
+                if matches(tf, ff, &e.topics, view) {
+                    rows.push((*id, e.position()));
+                }
+            }
+        }
+        n += insert_outbox(tx, &rows, false).await?;
+    }
+    Ok(n)
+}
+
 /// Inserts outbox rows. With `reset`, existing rows go back to pending.
 async fn insert_outbox(
     tx: &mut Transaction<'_, Postgres>,

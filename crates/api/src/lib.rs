@@ -1,5 +1,6 @@
 //! HTTP API: contract registration, event queries, a live SSE stream and the OpenAPI document.
 
+pub mod backfills;
 mod contracts;
 mod error;
 mod events;
@@ -30,7 +31,7 @@ use utoipa_axum::routes;
 
 pub use error::{ApiError, ErrorBody};
 
-use crate::models::{Health, NetworkHealth, WebhookQueue};
+use crate::models::{BackfillCounts, Health, NetworkHealth, WebhookQueue};
 
 /// Shared handler state.
 #[derive(Clone)]
@@ -100,6 +101,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
         (name = "contracts", description = "Contract registration and specs"),
         (name = "events", description = "Event queries and live streams"),
         (name = "webhooks", description = "Webhook subscriptions, delivery log and replay"),
+        (name = "backfills", description = "Backfill jobs: past events from the data lake"),
         (name = "system", description = "Health"),
     )
 )]
@@ -132,6 +134,9 @@ fn api_routes() -> (axum::Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(webhooks::dead_letters))
         .routes(routes!(webhooks::replay_dead))
         .routes(routes!(webhooks::replay))
+        .routes(routes!(backfills::create, backfills::list))
+        .routes(routes!(backfills::get, backfills::cancel))
+        .routes(routes!(backfills::retry))
         .split_for_parts()
 }
 
@@ -218,8 +223,10 @@ pub fn describe_metrics() {
 async fn health(State(st): State<AppState>) -> Response {
     let cursors = st.store.cursors().await;
     let queue = st.store.queue_depth().await;
-    let database = cursors.is_ok() && queue.is_ok();
+    let jobs = st.store.backfill_counts().await;
+    let database = cursors.is_ok() && queue.is_ok() && jobs.is_ok();
     let queue = queue.unwrap_or_default();
+    let jobs = jobs.unwrap_or_default();
     let now = chrono::Utc::now();
     let networks = cursors
         .unwrap_or_default()
@@ -238,6 +245,11 @@ async fn health(State(st): State<AppState>) -> Response {
         webhook_queue: WebhookQueue {
             pending: queue.pending,
             dead: queue.dead,
+        },
+        backfill_jobs: BackfillCounts {
+            pending: jobs.pending,
+            running: jobs.running,
+            failed: jobs.failed,
         },
     };
     let code = if database {

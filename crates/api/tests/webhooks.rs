@@ -200,7 +200,7 @@ async fn webhook_lifecycle() {
     };
     let queued = app
         .store
-        .commit_page(Network::Testnet, None, &next, &page, &[])
+        .commit_page(Network::Testnet, None, &next, (1, &[]), &page, &[])
         .await
         .unwrap();
     assert_eq!(queued, 2);

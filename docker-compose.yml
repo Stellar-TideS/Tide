@@ -1,7 +1,7 @@
 # Local development stack.
 #   docker compose up -d postgres                 # database only
 #   docker compose --profile local up -d          # + local Stellar network (quickstart, RPC on :8000/rpc)
-#   docker compose --profile app up -d            # + Tide ingesting public testnet, API and webhook worker
+#   docker compose --profile app up -d            # + Tide ingesting public testnet, API, webhook worker, backfill
 #                                                 #   (set TIDE_SECRET_KEY first: openssl rand -hex 32)
 #   docker compose --profile observability up -d  # + Jaeger for traces (UI on :16686)
 services:
@@ -36,6 +36,7 @@ services:
     environment:
       TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
       TIDE_TESTNET_RPC_URL: ${TIDE_TESTNET_RPC_URL:-https://soroban-testnet.stellar.org}
+      TIDE_TESTNET_DATALAKE_URL: ${TIDE_TESTNET_DATALAKE_URL:-public}
       TIDE_LOG_FORMAT: json
       RUST_LOG: info
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
@@ -76,6 +77,23 @@ services:
     restart: on-failure
     depends_on:
       tide-api:
+        condition: service_started
+
+  tide-backfill:
+    profiles: [app]
+    build: .
+    command: ["backfill", "run"]
+    environment:
+      TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
+      TIDE_TESTNET_RPC_URL: ${TIDE_TESTNET_RPC_URL:-https://soroban-testnet.stellar.org}
+      TIDE_TESTNET_DATALAKE_URL: ${TIDE_TESTNET_DATALAKE_URL:-public}
+      TIDE_LOG_FORMAT: json
+      RUST_LOG: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports: ["9103:9103"]
+    restart: on-failure
+    depends_on:
+      tide:
         condition: service_started
 
 volumes:

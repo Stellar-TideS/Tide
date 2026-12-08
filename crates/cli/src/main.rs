@@ -12,6 +12,8 @@ use serde_json::json;
 use tide_api::{ApiConfig, AppState};
 use tide_core::{ContractAddress, Executable, Network};
 use tide_decode::ContractSpec;
+use tide_ingest::backfill::{BackfillConfig, Backfiller, NetworkSource};
+use tide_ingest::datalake::DataLake;
 use tide_ingest::rpc::RpcClient;
 use tide_ingest::{Ingester, IngesterConfig};
 use tide_store::Store;
@@ -51,6 +53,9 @@ enum Command {
     Serve(ServeArgs),
     /// Deliver webhooks.
     Worker(WorkerArgs),
+    /// Backfill jobs: index past events from the data lake.
+    #[command(subcommand)]
+    Backfill(BackfillCmd),
     /// Print the OpenAPI document.
     Openapi,
     /// Print recent events as JSON lines, newest first.
@@ -158,8 +163,39 @@ struct WorkerArgs {
     migrate: bool,
 }
 
+#[derive(Subcommand)]
+enum BackfillCmd {
+    /// Run queued jobs until stopped.
+    Run(BackfillRunArgs),
+    /// Queue a job for a registered contract.
+    Add {
+        network: Network,
+        contract: ContractAddress,
+        #[arg(long)]
+        from: u32,
+        /// Inclusive. Default: just before live ingestion picked the contract up.
+        #[arg(long)]
+        to: Option<u32>,
+        /// Send the backfilled events to webhooks when the job is done.
+        #[arg(long)]
+        webhooks: bool,
+    },
+    /// List jobs, newest first.
+    List {
+        #[arg(long)]
+        network: Option<Network>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Cancel a pending or running job.
+    Cancel { id: i64 },
+    /// Resume a failed or cancelled job.
+    Retry { id: i64 },
+}
+
+/// Where ledgers come from, per network.
 #[derive(Args)]
-struct IngestArgs {
+struct Sources {
     #[arg(long, env = "TIDE_TESTNET_RPC_URL")]
     testnet_rpc_url: Option<String>,
     #[arg(long, env = "TIDE_MAINNET_RPC_URL")]
@@ -167,6 +203,103 @@ struct IngestArgs {
     /// RPC of a standalone network, e.g. quickstart `--local` (http://localhost:8000/rpc).
     #[arg(long, env = "TIDE_LOCAL_RPC_URL")]
     local_rpc_url: Option<String>,
+    /// Testnet data lake: `public`, or an s3://, gs://, http(s):// or file:// URL.
+    #[arg(long, env = "TIDE_TESTNET_DATALAKE_URL")]
+    testnet_datalake_url: Option<String>,
+    /// Mainnet data lake: `public`, or an s3://, gs://, http(s):// or file:// URL.
+    #[arg(long, env = "TIDE_MAINNET_DATALAKE_URL")]
+    mainnet_datalake_url: Option<String>,
+    #[arg(long, env = "TIDE_LOCAL_DATALAKE_URL")]
+    local_datalake_url: Option<String>,
+    #[arg(long, env = "TIDE_RPC_TIMEOUT_SECS", default_value_t = 30)]
+    rpc_timeout_secs: u64,
+}
+
+/// One network's configured sources.
+struct NetSources {
+    network: Network,
+    rpc: Arc<RpcClient>,
+    lake: Option<Arc<DataLake>>,
+}
+
+impl Sources {
+    /// Connects every network with an RPC URL; opens and checks its data lake, if any.
+    async fn open(self) -> anyhow::Result<Vec<NetSources>> {
+        let nets = [
+            (
+                Network::Testnet,
+                self.testnet_rpc_url,
+                self.testnet_datalake_url,
+            ),
+            (
+                Network::Mainnet,
+                self.mainnet_rpc_url,
+                self.mainnet_datalake_url,
+            ),
+            (Network::Local, self.local_rpc_url, self.local_datalake_url),
+        ];
+        let mut out = Vec::new();
+        for (network, rpc, lake) in nets {
+            let Some(rpc) = rpc else {
+                if lake.is_some() {
+                    warn!(%network, "data lake configured without an RPC URL; ignored");
+                }
+                continue;
+            };
+            let rpc = RpcClient::new(rpc, Duration::from_secs(self.rpc_timeout_secs))?;
+            let lake = match lake.as_deref() {
+                None => None,
+                Some(url) => {
+                    let url = if url == "public" {
+                        tide_ingest::datalake::public_url(network).with_context(|| {
+                            format!("there is no public data lake for {network}")
+                        })?
+                    } else {
+                        url
+                    };
+                    let lake = DataLake::open(url, network)
+                        .await
+                        .with_context(|| format!("open {network} data lake {url}"))?;
+                    info!(%network, lake = lake.url(), "data lake ready");
+                    Some(Arc::new(lake))
+                }
+            };
+            out.push(NetSources {
+                network,
+                rpc: Arc::new(rpc),
+                lake,
+            });
+        }
+        if out.is_empty() {
+            bail!(
+                "no network configured: set TIDE_TESTNET_RPC_URL, TIDE_MAINNET_RPC_URL or TIDE_LOCAL_RPC_URL"
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Args)]
+struct BackfillRunArgs {
+    #[command(flatten)]
+    sources: Sources,
+    /// Ledgers per page.
+    #[arg(long, env = "TIDE_BACKFILL_BATCH_SIZE", default_value_t = 64)]
+    batch_size: u32,
+    #[arg(
+        long,
+        env = "TIDE_BACKFILL_METRICS_ADDR",
+        default_value = "0.0.0.0:9103"
+    )]
+    metrics_addr: SocketAddr,
+    #[arg(long, env = "TIDE_MIGRATE")]
+    migrate: bool,
+}
+
+#[derive(Args)]
+struct IngestArgs {
+    #[command(flatten)]
+    sources: Sources,
     /// First testnet ledger when no cursor exists (default: latest).
     #[arg(long, env = "TIDE_TESTNET_START_LEDGER")]
     testnet_start_ledger: Option<u32>,
@@ -179,8 +312,6 @@ struct IngestArgs {
     batch_size: u32,
     #[arg(long, env = "TIDE_POLL_INTERVAL_MS", default_value_t = 2000)]
     poll_interval_ms: u64,
-    #[arg(long, env = "TIDE_RPC_TIMEOUT_SECS", default_value_t = 30)]
-    rpc_timeout_secs: u64,
     #[arg(long, env = "TIDE_METRICS_ADDR", default_value = "0.0.0.0:9100")]
     metrics_addr: SocketAddr,
     /// Apply migrations before starting.
@@ -257,6 +388,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Ingest(args) => ingest(store, args).await?,
         Command::Serve(args) => serve(store, args).await?,
         Command::Worker(args) => worker(store, args).await?,
+        Command::Backfill(cmd) => backfill(store, cmd).await?,
         Command::Openapi => {}
     }
     Ok(())
@@ -333,40 +465,30 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
     if args.migrate {
         store.migrate().await?;
     }
-    let networks = [
-        (
-            Network::Testnet,
-            args.testnet_rpc_url,
-            args.testnet_start_ledger,
-        ),
-        (
-            Network::Mainnet,
-            args.mainnet_rpc_url,
-            args.mainnet_start_ledger,
-        ),
-        (Network::Local, args.local_rpc_url, args.local_start_ledger),
-    ];
-    if networks.iter().all(|(_, url, _)| url.is_none()) {
-        bail!(
-            "no network configured: set TIDE_TESTNET_RPC_URL, TIDE_MAINNET_RPC_URL or TIDE_LOCAL_RPC_URL"
-        );
-    }
+    let networks = args.sources.open().await?;
     telemetry::init_metrics(args.metrics_addr)?;
     info!(addr = %args.metrics_addr, "metrics at /metrics");
 
     let store = Arc::new(store);
     let cancel = CancellationToken::new();
     let mut tasks = JoinSet::new();
-    for (network, url, start_ledger) in networks {
-        let Some(url) = url else { continue };
-        let rpc = RpcClient::new(url, Duration::from_secs(args.rpc_timeout_secs))?;
+    for src in networks {
+        let network = src.network;
+        let start_ledger = match network {
+            Network::Testnet => args.testnet_start_ledger,
+            Network::Mainnet => args.mainnet_start_ledger,
+            Network::Local => args.local_start_ledger,
+        };
         let cfg = IngesterConfig {
             batch_size: args.batch_size,
             poll_interval: Duration::from_millis(args.poll_interval_ms),
             start_ledger,
             ..IngesterConfig::new(network)
         };
-        let ingester = Ingester::new(cfg, Arc::new(rpc), store.clone());
+        let mut ingester = Ingester::new(cfg, src.rpc, store.clone());
+        if let Some(lake) = src.lake {
+            ingester = ingester.with_lake(lake);
+        }
         let token = cancel.child_token();
         tasks.spawn(async move { (network, ingester.run(token).await) });
     }
@@ -386,6 +508,92 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
         bail!("ingestion stopped with errors");
     }
     info!("ingestion stopped cleanly");
+    Ok(())
+}
+
+async fn backfill(store: Store, cmd: BackfillCmd) -> anyhow::Result<()> {
+    match cmd {
+        BackfillCmd::Run(args) => {
+            if args.migrate {
+                store.migrate().await?;
+            }
+            let networks = args.sources.open().await?;
+            telemetry::init_metrics(args.metrics_addr)?;
+            tide_ingest::describe_metrics();
+            let sources = networks
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.network,
+                        NetworkSource {
+                            rpc: s.rpc,
+                            lake: s.lake,
+                        },
+                    )
+                })
+                .collect();
+            let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "backfill".into());
+            let cfg = BackfillConfig {
+                batch_size: args.batch_size.max(1),
+                ..BackfillConfig::new(format!("{host}-{}", std::process::id()))
+            };
+            let runner = Backfiller::new(cfg, Arc::new(store), sources);
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(runner.run(cancel.clone()));
+            shutdown_signal().await;
+            info!("shutdown requested; finishing the current page");
+            cancel.cancel();
+            task.await??;
+        }
+        BackfillCmd::Add {
+            network,
+            contract,
+            from,
+            to,
+            webhooks,
+        } => {
+            if store.contract(network, &contract).await?.is_none() {
+                bail!("{contract} is not registered on {network}");
+            }
+            if from == 0 || to.is_some_and(|t| t < from) {
+                bail!("the range must start at ledger 1 or later and end at or after --from");
+            }
+            let job = store
+                .create_backfill(&tide_store::NewBackfill {
+                    network,
+                    contract,
+                    from_ledger: from,
+                    to_ledger: to,
+                    deliver_webhooks: webhooks,
+                })
+                .await?;
+            println!("queued backfill job {}", job.id);
+        }
+        BackfillCmd::List { network, limit } => {
+            for j in store.backfills(network, None, limit.clamp(1, 500)).await? {
+                let to = j.to_ledger.map_or("live".into(), |t| t.to_string());
+                let next = j.next_ledger.map_or("-".into(), |n| n.to_string());
+                println!(
+                    "{}\t{}\t{}\t{}-{to}\tnext={next}\t{}\tevents={}\t{}",
+                    j.id,
+                    j.network,
+                    j.contract,
+                    j.from_ledger,
+                    j.status.as_str(),
+                    j.events_stored,
+                    j.error.unwrap_or_default()
+                );
+            }
+        }
+        BackfillCmd::Cancel { id } => match store.cancel_backfill(id).await? {
+            Some(j) => println!("job {id} is {}", j.status.as_str()),
+            None => bail!("no backfill job {id}"),
+        },
+        BackfillCmd::Retry { id } => match store.retry_backfill(id).await? {
+            Some(j) => println!("job {id} is {}", j.status.as_str()),
+            None => bail!("no backfill job {id}"),
+        },
+    }
     Ok(())
 }
 

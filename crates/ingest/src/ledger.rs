@@ -73,6 +73,16 @@ pub struct RawEvent {
     pub event: ContractEvent,
 }
 
+/// What an entry held before a write, from the metadata's `State` pre-image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before<T> {
+    /// No pre-image in the metadata.
+    Unknown,
+    /// The entry was created by this write.
+    Absent,
+    Value(T),
+}
+
 /// Something that happened in a ledger, in execution order.
 #[derive(Debug, Clone)]
 pub enum Item {
@@ -81,12 +91,14 @@ pub enum Item {
     Instance {
         contract: [u8; 32],
         executable: ContractExecutable,
+        before: Before<ContractExecutable>,
     },
     /// A CAP-85 executable tag entry was written; `hash` is `None` if the value is malformed.
     TagValue {
         owner: String,
         tag: String,
         hash: Option<[u8; 32]>,
+        before: Before<Option<[u8; 32]>>,
     },
 }
 
@@ -154,19 +166,49 @@ pub fn process_page(
                 detail: format!("reported hash {} differs from header hash", info.hash),
             });
         }
-        let prev_cursor = out.last().map(|p| &p.cursor).or(prev);
-        if let Some(p) = prev_cursor
-            && p.hash != parsed.prev_hash
-        {
-            return Err(LedgerError::PrevHash {
-                sequence: info.sequence,
-                prev: p.ledger,
-            });
-        }
+        check_chain(prev, &out, &parsed)?;
         out.push(parsed);
         next = next.saturating_add(1);
     }
     Ok(out)
+}
+
+/// Validates and parses consecutive ledgers read from a data lake, starting at `expected`.
+pub fn process_metas(
+    prev: Option<&Cursor>,
+    expected: u32,
+    metas: &[LedgerCloseMeta],
+    watch: &WatchSet,
+) -> Result<Vec<ParsedLedger>, LedgerError> {
+    let mut out: Vec<ParsedLedger> = Vec::with_capacity(metas.len());
+    for lcm in metas {
+        let next = expected.saturating_add(index_u32(out.len()));
+        let parsed = parse_ledger(lcm, watch)?;
+        if parsed.cursor.ledger != next {
+            return Err(LedgerError::Sequence {
+                expected: next,
+                got: parsed.cursor.ledger,
+            });
+        }
+        check_chain(prev, &out, &parsed)?;
+        out.push(parsed);
+    }
+    Ok(out)
+}
+
+/// The ledger must name the hash of the one before it, if that one is known.
+fn check_chain(
+    prev: Option<&Cursor>,
+    done: &[ParsedLedger],
+    parsed: &ParsedLedger,
+) -> Result<(), LedgerError> {
+    match done.last().map(|p| &p.cursor).or(prev) {
+        Some(p) if p.hash != parsed.prev_hash => Err(LedgerError::PrevHash {
+            sequence: parsed.cursor.ledger,
+            prev: p.ledger,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Verifies the header hash and extracts what the watch set needs.
@@ -321,13 +363,20 @@ impl Extract<'_> {
     }
 
     fn changes(&mut self, changes: &LedgerEntryChanges) {
+        // Each `Updated` follows a `State` holding the entry's previous value.
+        let mut state: Option<&LedgerEntryData> = None;
         for change in changes.iter() {
-            let entry = match change {
-                LedgerEntryChange::Created(e)
-                | LedgerEntryChange::Updated(e)
-                | LedgerEntryChange::Restored(e) => e,
-                LedgerEntryChange::Removed(_) | LedgerEntryChange::State(_) => continue,
+            let (entry, kind) = match change {
+                LedgerEntryChange::State(e) => {
+                    state = Some(&e.data);
+                    continue;
+                }
+                LedgerEntryChange::Created(e) => (e, Write::Created),
+                LedgerEntryChange::Updated(e) => (e, Write::Updated),
+                LedgerEntryChange::Restored(e) => (e, Write::Restored),
+                LedgerEntryChange::Removed(_) => continue,
             };
+            let prior = state.take();
             match &entry.data {
                 LedgerEntryData::ContractData(d)
                     if d.durability == ContractDataDurability::Persistent =>
@@ -338,22 +387,45 @@ impl Extract<'_> {
                             ScVal::LedgerKeyContractInstance,
                             ScVal::ContractInstance(inst),
                         ) if self.watch.contracts.contains(&id.0.0) => {
+                            let before = kind.before(&inst.executable, || {
+                                prior.and_then(|p| match p {
+                                    LedgerEntryData::ContractData(pd) => match (&pd.key, &pd.val) {
+                                        (
+                                            ScVal::LedgerKeyContractInstance,
+                                            ScVal::ContractInstance(pi),
+                                        ) if pd.contract == d.contract => {
+                                            Some(pi.executable.clone())
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                })
+                            });
                             self.items.push(Item::Instance {
                                 contract: id.0.0,
                                 executable: inst.executable.clone(),
+                                before,
                             });
                         }
                         (owner, ScVal::ExecutableTag(tag), val) => {
                             let key = (owner.to_string(), lossy(tag.as_slice()));
                             if self.watch.external_refs.contains(&key) {
-                                let hash = match val {
-                                    ScVal::Bytes(b) => <[u8; 32]>::try_from(b.as_slice()).ok(),
-                                    _ => None,
-                                };
+                                let hash = tag_hash(val);
+                                let before = kind.before(&hash, || {
+                                    prior.and_then(|p| match p {
+                                        LedgerEntryData::ContractData(pd)
+                                            if pd.contract == d.contract && pd.key == d.key =>
+                                        {
+                                            Some(tag_hash(&pd.val))
+                                        }
+                                        _ => None,
+                                    })
+                                });
                                 self.items.push(Item::TagValue {
                                     owner: key.0,
                                     tag: key.1,
                                     hash,
+                                    before,
                                 });
                             }
                         }
@@ -366,6 +438,31 @@ impl Extract<'_> {
                 _ => {}
             }
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Write {
+    Created,
+    Updated,
+    Restored,
+}
+
+impl Write {
+    /// The pre-image for this kind of write; a restore brings back the archived value.
+    fn before<T: Clone>(self, now: &T, prior: impl FnOnce() -> Option<T>) -> Before<T> {
+        match self {
+            Write::Created => Before::Absent,
+            Write::Restored => Before::Value(now.clone()),
+            Write::Updated => prior().map_or(Before::Unknown, Before::Value),
+        }
+    }
+}
+
+fn tag_hash(val: &ScVal) -> Option<[u8; 32]> {
+    match val {
+        ScVal::Bytes(b) => <[u8; 32]>::try_from(b.as_slice()).ok(),
+        _ => None,
     }
 }
 

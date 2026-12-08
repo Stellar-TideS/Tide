@@ -207,3 +207,69 @@ pub fn tag_write(owner: [u8; 32], tag: &str, hash: [u8; 32]) -> LedgerEntryChang
         val: ScVal::Bytes(ScBytes(hash.to_vec().try_into().unwrap_or_default())),
     })))
 }
+
+/// An upgrade as the network records it: the old instance (`State`), then the new one.
+pub fn instance_upgrade(
+    contract: [u8; 32],
+    old: ContractExecutable,
+    new: ContractExecutable,
+) -> Vec<LedgerEntryChange> {
+    vec![
+        LedgerEntryChange::State(entry(instance_data(contract, old))),
+        LedgerEntryChange::Updated(entry(instance_data(contract, new))),
+    ]
+}
+
+/// A contract deployment.
+pub fn instance_create(contract: [u8; 32], executable: ContractExecutable) -> LedgerEntryChange {
+    LedgerEntryChange::Created(entry(instance_data(contract, executable)))
+}
+
+/// Writes `ledgers` (consecutive) to `dir` in the Galexie layout, with its manifest.
+pub fn write_lake(
+    dir: &std::path::Path,
+    passphrase: &str,
+    ledgers: &[LedgerCloseMeta],
+    per_batch: u32,
+    per_partition: u32,
+) {
+    use crate::datalake::{Manifest, encode_batch};
+    let manifest = Manifest {
+        network_passphrase: passphrase.into(),
+        compression: "zstd".into(),
+        ledgers_per_batch: per_batch,
+        batches_per_partition: per_partition,
+    };
+    let seq = |l: &LedgerCloseMeta| match l {
+        LedgerCloseMeta::V0(m) => m.ledger_header.header.ledger_seq,
+        LedgerCloseMeta::V1(m) => m.ledger_header.header.ledger_seq,
+        LedgerCloseMeta::V2(m) => m.ledger_header.header.ledger_seq,
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let config = serde_json::json!({
+        "networkPassphrase": passphrase, "version": "1.0", "compression": "zstd",
+        "ledgersPerBatch": per_batch, "batchesPerPartition": per_partition,
+    });
+    let _ = std::fs::write(dir.join(".config.json"), config.to_string());
+    let mut batches: std::collections::BTreeMap<u32, Vec<LedgerCloseMeta>> = Default::default();
+    for l in ledgers {
+        batches
+            .entry(manifest.batch_start(seq(l)))
+            .or_default()
+            .push(l.clone());
+    }
+    for (start, ls) in batches {
+        let first = ls.first().map(seq).unwrap_or(start);
+        let end = first + ls.len() as u32 - 1;
+        let batch = stellar_xdr::LedgerCloseMetaBatch {
+            start_sequence: first,
+            end_sequence: end,
+            ledger_close_metas: ls.try_into().unwrap_or_default(),
+        };
+        let path = dir.join(manifest.key(start));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, encode_batch(&batch).unwrap_or_default());
+    }
+}

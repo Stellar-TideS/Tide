@@ -124,7 +124,7 @@ async fn seed(store: &Store) -> Vec<String> {
         );
         let next = cursor(l);
         store
-            .commit_page(Network::Testnet, prev.as_ref(), &next, &evs, &[])
+            .commit_page(Network::Testnet, prev.as_ref(), &next, (1, &[]), &evs, &[])
             .await
             .unwrap();
         prev = Some(next);
@@ -408,6 +408,7 @@ async fn stream_tails_live_events_and_resumes() {
                 Network::Testnet,
                 Some(&cursor(104)),
                 &cursor(105),
+                (1, &[]),
                 &evs,
                 &[],
             )
