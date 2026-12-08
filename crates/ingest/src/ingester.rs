@@ -252,16 +252,21 @@ impl Ingester {
                   wasm = ?c.executable.wasm_hash().map(hex::encode), "contract executable changed");
         }
 
-        if let Err(e) = self
+        let queued = match self
             .store
             .commit_page(net, self.cursor.as_ref(), &next, &events, &changes)
             .await
         {
-            if matches!(e, StoreError::CursorConflict { .. }) {
-                self.cursor_loaded = false;
+            Ok(q) => q,
+            Err(e) => {
+                if matches!(e, StoreError::CursorConflict { .. }) {
+                    self.cursor_loaded = false;
+                }
+                return Err(e.into());
             }
-            return Err(e.into());
-        }
+        };
+        metrics::counter!("tide_webhook_enqueued_total", "network" => net.as_str())
+            .increment(queued);
 
         let label = net.as_str();
         counter!("tide_ingest_ledgers_total", "network" => label).increment(count as u64);

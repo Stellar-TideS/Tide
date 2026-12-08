@@ -30,5 +30,9 @@ pub fn describe_metrics() {
     );
     describe_counter!("tide_ingest_ledgers_total", "Ledgers committed.");
     describe_counter!("tide_ingest_events_total", "Events committed.");
+    describe_counter!(
+        "tide_webhook_enqueued_total",
+        "Webhook deliveries queued by ingestion."
+    );
     describe_counter!("tide_ingest_errors_total", "Failed ingest steps by kind.");
 }

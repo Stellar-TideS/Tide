@@ -7,8 +7,9 @@ publish.workspace = true
 
 [dependencies]
 tide-core.workspace = true
-tide-store.workspace = true
+tide-store = { workspace = true, features = ["openapi"] }
 tide-decode.workspace = true
+tide-webhooks.workspace = true
 axum.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
@@ -23,11 +24,11 @@ thiserror.workspace = true
 tracing.workspace = true
 metrics.workspace = true
 hex.workspace = true
-base64 = "0.22"
+base64.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-tide-store = { workspace = true, features = ["testing"] }
+tide-store = { workspace = true, features = ["testing", "openapi"] }
 reqwest = { workspace = true, features = ["stream"] }
 
 [lints]

@@ -15,9 +15,13 @@ hex.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 testcontainers-modules = { workspace = true, optional = true }
+serde.workspace = true
+base64.workspace = true
+utoipa = { workspace = true, optional = true }
 
 [features]
 testing = ["dep:testcontainers-modules"]
+openapi = ["dep:utoipa"]
 
 [dev-dependencies]
 tide-store = { path = ".", features = ["testing"] }

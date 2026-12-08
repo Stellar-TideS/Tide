@@ -219,6 +219,187 @@ impl TopicFilter {
     }
 }
 
+/// Comparison for a [`FieldFilter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldOp {
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    In,
+    Exists,
+}
+
+/// A condition on an event's decoded JSON.
+///
+/// `path` is dot-separated and starts at `topics`, `data` or `fields`, e.g. `fields.amount`
+/// or `topics.1`; numeric segments index arrays. Integers compare numerically whether
+/// they are JSON numbers or decimal strings, so big integers work. A missing path never
+/// matches, except `exists` with value `false`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FieldFilter {
+    pub path: String,
+    pub op: FieldOp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+}
+
+/// Maximum field filters on one subscription.
+pub const MAX_FIELD_FILTERS: usize = 16;
+
+#[derive(Debug, thiserror::Error)]
+#[error("invalid field filter on {path:?}: {reason}")]
+pub struct InvalidFieldFilter {
+    pub path: String,
+    pub reason: &'static str,
+}
+
+/// The parts of an event field filters can see.
+#[derive(Debug, Clone, Copy)]
+pub struct EventJson<'a> {
+    pub topics: &'a serde_json::Value,
+    pub data: &'a serde_json::Value,
+    pub fields: Option<&'a serde_json::Value>,
+}
+
+impl FieldFilter {
+    pub fn validate(&self) -> Result<(), InvalidFieldFilter> {
+        let bad = |reason| {
+            Err(InvalidFieldFilter {
+                path: self.path.clone(),
+                reason,
+            })
+        };
+        let root = self.path.split('.').next().unwrap_or_default();
+        if !matches!(root, "topics" | "data" | "fields") {
+            return bad("path must start with topics, data or fields");
+        }
+        if self.path.split('.').any(str::is_empty) {
+            return bad("empty path segment");
+        }
+        match (self.op, &self.value) {
+            (FieldOp::Exists, None | Some(serde_json::Value::Bool(_))) => Ok(()),
+            (FieldOp::Exists, Some(_)) => bad("exists takes true, false or no value"),
+            (_, None) => bad("value is required"),
+            (FieldOp::In, Some(serde_json::Value::Array(_))) => Ok(()),
+            (FieldOp::In, Some(_)) => bad("in takes an array"),
+            (FieldOp::Gt | FieldOp::Gte | FieldOp::Lt | FieldOp::Lte, Some(v)) => {
+                if as_integer(v).is_some() {
+                    Ok(())
+                } else {
+                    bad("ordering comparisons take an integer")
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub fn matches(&self, ev: EventJson<'_>) -> bool {
+        let found = lookup(ev, &self.path);
+        let want = self.value.as_ref();
+        match (self.op, found) {
+            (FieldOp::Exists, f) => {
+                let present = f.is_some_and(|v| !v.is_null());
+                present == want.and_then(serde_json::Value::as_bool).unwrap_or(true)
+            }
+            (_, None) => false,
+            (FieldOp::Eq, Some(v)) => want.is_some_and(|w| json_eq(v, w)),
+            (FieldOp::Ne, Some(v)) => want.is_some_and(|w| !json_eq(v, w)),
+            (FieldOp::In, Some(v)) => want
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|ws| ws.iter().any(|w| json_eq(v, w))),
+            (op, Some(v)) => {
+                let (Some(a), Some(b)) = (as_integer(v), want.and_then(as_integer)) else {
+                    return false;
+                };
+                let ord = cmp_integers(&a, &b);
+                match op {
+                    FieldOp::Gt => ord.is_gt(),
+                    FieldOp::Gte => ord.is_ge(),
+                    FieldOp::Lt => ord.is_lt(),
+                    _ => ord.is_le(),
+                }
+            }
+        }
+    }
+
+    /// True if every filter matches.
+    pub fn all_match(filters: &[FieldFilter], ev: EventJson<'_>) -> bool {
+        filters.iter().all(|f| f.matches(ev))
+    }
+}
+
+fn lookup<'a>(ev: EventJson<'a>, path: &str) -> Option<&'a serde_json::Value> {
+    let mut segs = path.split('.');
+    let mut cur = match segs.next()? {
+        "topics" => ev.topics,
+        "data" => ev.data,
+        "fields" => ev.fields?,
+        _ => return None,
+    };
+    for seg in segs {
+        cur = match cur {
+            serde_json::Value::Object(m) => m.get(seg)?,
+            serde_json::Value::Array(a) => a.get(seg.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn json_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    match (as_integer(a), as_integer(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// A canonical integer: sign and digits without leading zeros (`"0"` is non-negative).
+#[derive(Debug, PartialEq, Eq)]
+struct BigInt {
+    negative: bool,
+    digits: String,
+}
+
+fn as_integer(v: &serde_json::Value) -> Option<BigInt> {
+    let s = match v {
+        serde_json::Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        _ => return None,
+    };
+    let (negative, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.as_str()),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let digits = if trimmed.is_empty() { "0" } else { trimmed };
+    Some(BigInt {
+        negative: negative && digits != "0",
+        digits: digits.to_owned(),
+    })
+}
+
+fn cmp_integers(a: &BigInt, b: &BigInt) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let magnitude = a
+        .digits
+        .len()
+        .cmp(&b.digits.len())
+        .then_with(|| a.digits.cmp(&b.digits));
+    match (a.negative, b.negative) {
+        (false, false) => magnitude,
+        (true, true) => magnitude.reverse(),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+    }
+}
+
 /// A contract address (`C...` strkey) validated on construction.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContractAddress {
@@ -312,6 +493,57 @@ mod tests {
         assert!(f(json!(["**", "x"])).validate().is_err());
         assert!(f(json!(["a", "b", "c", "d", "e"])).validate().is_err());
         assert!(f(json!(["a", "b", "c", "d", "**"])).validate().is_ok());
+    }
+
+    #[test]
+    fn field_filters_compare_big_integers_and_paths() {
+        use serde_json::json;
+        let topics = json!(["transfer", "GA", "GB"]);
+        let data = json!("5");
+        let fields = json!({
+            "amount": "340282366920938463463374607431768211455",
+            "to": "GB",
+            "memo": null,
+            "nested": {"list": [1, "-20"]}
+        });
+        let ev = EventJson {
+            topics: &topics,
+            data: &data,
+            fields: Some(&fields),
+        };
+        let f = |v: serde_json::Value| -> FieldFilter {
+            let f: FieldFilter = serde_json::from_value(v).unwrap();
+            f.validate().unwrap();
+            f
+        };
+        assert!(f(json!({"path": "fields.amount", "op": "gt", "value": "340282366920938463463374607431768211454"})).matches(ev));
+        assert!(f(json!({"path": "fields.amount", "op": "gte", "value": 1})).matches(ev));
+        assert!(!f(json!({"path": "fields.amount", "op": "lt", "value": "-1"})).matches(ev));
+        assert!(f(json!({"path": "fields.nested.list.1", "op": "lt", "value": -3})).matches(ev));
+        assert!(f(json!({"path": "fields.nested.list.0", "op": "eq", "value": "001"})).matches(ev));
+        assert!(f(json!({"path": "data", "op": "eq", "value": 5})).matches(ev));
+        assert!(f(json!({"path": "topics.2", "op": "in", "value": ["GA", "GB"]})).matches(ev));
+        assert!(f(json!({"path": "topics.0", "op": "ne", "value": "mint"})).matches(ev));
+        assert!(f(json!({"path": "fields.to", "op": "exists"})).matches(ev));
+        assert!(!f(json!({"path": "fields.memo", "op": "exists"})).matches(ev));
+        assert!(f(json!({"path": "fields.nope", "op": "exists", "value": false})).matches(ev));
+        // Missing paths never match other ops.
+        assert!(!f(json!({"path": "fields.nope", "op": "ne", "value": 1})).matches(ev));
+        assert!(!f(json!({"path": "topics.9", "op": "eq", "value": "x"})).matches(ev));
+        // Zero has one sign.
+        assert!(f(json!({"path": "data", "op": "gt", "value": "-0"})).matches(ev));
+
+        for bad in [
+            json!({"path": "amount", "op": "eq", "value": 1}),
+            json!({"path": "fields..a", "op": "eq", "value": 1}),
+            json!({"path": "fields.a", "op": "eq"}),
+            json!({"path": "fields.a", "op": "gt", "value": "abc"}),
+            json!({"path": "fields.a", "op": "in", "value": 1}),
+            json!({"path": "fields.a", "op": "exists", "value": 1}),
+        ] {
+            let f: FieldFilter = serde_json::from_value(bad.clone()).unwrap();
+            assert!(f.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

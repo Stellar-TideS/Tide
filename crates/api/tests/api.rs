@@ -37,6 +37,7 @@ async fn start(tokens: &[&str], stream_poll: Duration) -> App {
     let cfg = ApiConfig {
         tokens: tokens.iter().map(|t| (*t).to_owned()).collect(),
         stream_poll,
+        ..ApiConfig::default()
     };
     let state = AppState::new(store.clone(), &cfg, cancel.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

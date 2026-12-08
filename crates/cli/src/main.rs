@@ -49,6 +49,8 @@ enum Command {
     Ingest(IngestArgs),
     /// Serve the HTTP API (queries, live SSE stream, OpenAPI at /openapi.json).
     Serve(ServeArgs),
+    /// Deliver webhooks.
+    Worker(WorkerArgs),
     /// Print the OpenAPI document.
     Openapi,
     /// Print recent events as JSON lines, newest first.
@@ -97,7 +99,61 @@ struct ServeArgs {
     stream_poll_ms: u64,
     #[arg(long, env = "TIDE_API_METRICS_ADDR", default_value = "0.0.0.0:9101")]
     metrics_addr: SocketAddr,
+    #[command(flatten)]
+    webhooks: WebhookSecurity,
     /// Apply migrations before starting.
+    #[arg(long, env = "TIDE_MIGRATE")]
+    migrate: bool,
+}
+
+#[derive(Args)]
+struct WebhookSecurity {
+    /// 32-byte key (hex or base64) that encrypts webhook secrets at rest.
+    /// The API and every worker need the same key.
+    #[arg(long, env = "TIDE_SECRET_KEY", hide_env_values = true)]
+    secret_key: Option<String>,
+    /// Refuse webhook endpoints on private, loopback and other reserved addresses.
+    #[arg(long, env = "TIDE_WEBHOOK_BLOCK_PRIVATE")]
+    block_private: bool,
+}
+
+impl WebhookSecurity {
+    fn secrets(&self) -> anyhow::Result<Option<tide_webhooks::SecretBox>> {
+        self.secret_key
+            .as_deref()
+            .map(tide_webhooks::SecretBox::from_text)
+            .transpose()
+            .context("TIDE_SECRET_KEY")
+    }
+}
+
+#[derive(Args)]
+struct WorkerArgs {
+    #[command(flatten)]
+    webhooks: WebhookSecurity,
+    /// Subscriptions delivered concurrently.
+    #[arg(long, env = "TIDE_WEBHOOK_CONCURRENCY", default_value_t = 32)]
+    concurrency: u32,
+    #[arg(long, env = "TIDE_WEBHOOK_TIMEOUT_SECS", default_value_t = 10)]
+    timeout_secs: u64,
+    /// Attempts per event before it is dead-lettered.
+    #[arg(long, env = "TIDE_WEBHOOK_MAX_ATTEMPTS", default_value_t = 12)]
+    max_attempts: u32,
+    #[arg(long, env = "TIDE_WEBHOOK_BACKOFF_BASE_MS", default_value_t = 5000)]
+    backoff_base_ms: u64,
+    #[arg(long, env = "TIDE_WEBHOOK_BACKOFF_CAP_SECS", default_value_t = 3600)]
+    backoff_cap_secs: u64,
+    /// Consecutive failed attempts that disable a subscription.
+    #[arg(long, env = "TIDE_WEBHOOK_DISABLE_AFTER", default_value_t = 50)]
+    disable_after: u32,
+    /// Days to keep delivered rows and the delivery log.
+    #[arg(long, env = "TIDE_WEBHOOK_RETAIN_DAYS", default_value_t = 7)]
+    retain_days: u64,
+    /// Seconds in-flight deliveries may take to finish on shutdown.
+    #[arg(long, env = "TIDE_WEBHOOK_DRAIN_SECS", default_value_t = 30)]
+    drain_secs: u64,
+    #[arg(long, env = "TIDE_WORKER_METRICS_ADDR", default_value = "0.0.0.0:9102")]
+    metrics_addr: SocketAddr,
     #[arg(long, env = "TIDE_MIGRATE")]
     migrate: bool,
 }
@@ -200,6 +256,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Command::Ingest(args) => ingest(store, args).await?,
         Command::Serve(args) => serve(store, args).await?,
+        Command::Worker(args) => worker(store, args).await?,
         Command::Openapi => {}
     }
     Ok(())
@@ -347,9 +404,15 @@ async fn serve(store: Store, args: ServeArgs) -> anyhow::Result<()> {
     if tokens.is_empty() {
         warn!("TIDE_API_TOKENS is not set: the API accepts unauthenticated requests");
     }
+    let secrets = args.webhooks.secrets()?;
+    if secrets.is_none() {
+        warn!("TIDE_SECRET_KEY is not set: webhook endpoints are unavailable");
+    }
     let cfg = ApiConfig {
         tokens,
         stream_poll: Duration::from_millis(args.stream_poll_ms),
+        secrets,
+        block_private: args.webhooks.block_private,
     };
     let cancel = CancellationToken::new();
     let state = AppState::new(Arc::new(store), &cfg, cancel.clone());
@@ -363,6 +426,46 @@ async fn serve(store: Store, args: ServeArgs) -> anyhow::Result<()> {
     cancel.cancel();
     server.await??;
     info!("API stopped");
+    Ok(())
+}
+
+async fn worker(store: Store, args: WorkerArgs) -> anyhow::Result<()> {
+    if args.migrate {
+        store.migrate().await?;
+    }
+    let secrets = args
+        .webhooks
+        .secrets()?
+        .context("the worker needs TIDE_SECRET_KEY to decrypt webhook secrets")?;
+    telemetry::init_metrics(args.metrics_addr)?;
+    tide_webhooks::describe_metrics();
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "worker".into());
+    let cfg = tide_webhooks::WorkerConfig {
+        concurrency: args.concurrency,
+        request_timeout: Duration::from_secs(args.timeout_secs),
+        max_attempts: args.max_attempts.max(1),
+        backoff_base: Duration::from_millis(args.backoff_base_ms),
+        backoff_cap: Duration::from_secs(args.backoff_cap_secs),
+        disable_after: args.disable_after.max(1),
+        block_private: args.webhooks.block_private,
+        retain: Duration::from_secs(args.retain_days * 24 * 3600),
+        drain_timeout: Duration::from_secs(args.drain_secs),
+        ..tide_webhooks::WorkerConfig::new(format!("{host}-{}", std::process::id()))
+    };
+    let store = Arc::new(store);
+    let cancel = CancellationToken::new();
+    // Reuse the API's NOTIFY listener to wake on new events.
+    let wake = AppState::new(store.clone(), &ApiConfig::default(), cancel.clone());
+    let rx = wake.notify.subscribe();
+    let listener = tokio::spawn(tide_api::listen(wake));
+    let w = tide_webhooks::Worker::new(cfg, store, secrets)?.with_wake(rx);
+    let run = tokio::spawn(w.run(cancel.clone()));
+    shutdown_signal().await;
+    info!("shutdown requested; flushing in-flight deliveries");
+    cancel.cancel();
+    run.await??;
+    listener.abort();
+    info!("worker stopped");
     Ok(())
 }
 

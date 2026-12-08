@@ -12,8 +12,15 @@ use tide_core::{ContractAddress, EventStage, Network};
 
 mod contracts;
 mod events;
+mod json;
+mod webhooks;
 pub use contracts::{ExecutableChange, WatchedContract};
 pub use events::{EventQuery, Order};
+pub use json::EventDto;
+pub use webhooks::{
+    AttemptLog, AttemptRecord, EncryptedSecret, Lease, LeaseLost, NewSubscription, OutboxItem,
+    Outcome, QueueDepth, Subscription, SubscriptionStatus, SubscriptionUpdate,
+};
 
 /// Postgres channel notified with the network name when new events commit.
 pub const NOTIFY_CHANNEL: &str = "tide_events";
@@ -22,7 +29,7 @@ pub const NOTIFY_CHANNEL: &str = "tide_events";
 pub const PARTITION_SIZE: u32 = 1_000_000;
 
 /// Rows per multi-row insert; keeps bind parameters well under Postgres' 65535 limit.
-const INSERT_CHUNK: usize = 1_000;
+pub(crate) const INSERT_CHUNK: usize = 1_000;
 
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -213,8 +220,9 @@ impl Store {
         }))
     }
 
-    /// Atomically inserts a page of events and executable changes, and advances the
-    /// cursor from `prev` to `next`.
+    /// Atomically inserts a page of events and executable changes, queues webhook
+    /// deliveries for them, and advances the cursor from `prev` to `next`.
+    /// Returns the number of deliveries queued.
     ///
     /// Event inserts are idempotent. The cursor only moves if it still equals `prev`,
     /// so two ingesters on one network cannot interleave.
@@ -225,7 +233,7 @@ impl Store {
         next: &Cursor,
         events: &[NewEvent],
         changes: &[ExecutableChange],
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let mut tx = self.pool.begin().await?;
 
         let created = self.ensure_partitions(&mut tx, events).await?;
@@ -235,6 +243,7 @@ impl Store {
         for c in changes {
             contracts::record_executable(&mut tx, network, c, "ledger").await?;
         }
+        let queued = webhooks::enqueue(&mut tx, network, events).await?;
 
         let moved = match prev {
             None => sqlx::query(
@@ -282,7 +291,7 @@ impl Store {
         {
             known.extend(created);
         }
-        Ok(())
+        Ok(queued)
     }
 
     /// Newest events first, for inspection from the CLI.

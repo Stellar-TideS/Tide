@@ -1,7 +1,8 @@
 # Local development stack.
 #   docker compose up -d postgres                 # database only
 #   docker compose --profile local up -d          # + local Stellar network (quickstart, RPC on :8000/rpc)
-#   docker compose --profile app up -d            # + Tide ingesting public testnet
+#   docker compose --profile app up -d            # + Tide ingesting public testnet, API and webhook worker
+#                                                 #   (set TIDE_SECRET_KEY first: openssl rand -hex 32)
 #   docker compose --profile observability up -d  # + Jaeger for traces (UI on :16686)
 services:
   postgres:
@@ -50,12 +51,31 @@ services:
     environment:
       TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
       TIDE_API_TOKENS: ${TIDE_API_TOKENS:-}
+      TIDE_SECRET_KEY: ${TIDE_SECRET_KEY:-}
+      TIDE_WEBHOOK_BLOCK_PRIVATE: ${TIDE_WEBHOOK_BLOCK_PRIVATE:-false}
       TIDE_LOG_FORMAT: json
       RUST_LOG: info
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports: ["8080:8080", "9101:9101"]
     depends_on:
       tide:
+        condition: service_started
+
+  tide-worker:
+    profiles: [app]
+    build: .
+    command: ["worker"]
+    environment:
+      TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
+      TIDE_SECRET_KEY: ${TIDE_SECRET_KEY:-}
+      TIDE_WEBHOOK_BLOCK_PRIVATE: ${TIDE_WEBHOOK_BLOCK_PRIVATE:-false}
+      TIDE_LOG_FORMAT: json
+      RUST_LOG: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports: ["9102:9102"]
+    restart: on-failure
+    depends_on:
+      tide-api:
         condition: service_started
 
 volumes:

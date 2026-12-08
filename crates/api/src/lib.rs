@@ -5,6 +5,7 @@ mod error;
 mod events;
 mod extract;
 pub mod models;
+pub mod webhooks;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +30,7 @@ use utoipa_axum::routes;
 
 pub use error::{ApiError, ErrorBody};
 
-use crate::models::{Health, NetworkHealth};
+use crate::models::{Health, NetworkHealth, WebhookQueue};
 
 /// Shared handler state.
 #[derive(Clone)]
@@ -43,12 +44,18 @@ pub struct AppState {
     pub stream_poll: Duration,
     /// SHA-256 of accepted bearer tokens; empty disables auth.
     token_hashes: Arc<Vec<[u8; 32]>>,
+    /// Encrypts webhook secrets; webhooks are unavailable without it.
+    pub secrets: Option<tide_webhooks::SecretBox>,
+    /// Refuse webhook URLs on private addresses.
+    pub block_private: bool,
 }
 
 pub struct ApiConfig {
     /// Accepted bearer tokens. Empty disables authentication.
     pub tokens: Vec<String>,
     pub stream_poll: Duration,
+    pub secrets: Option<tide_webhooks::SecretBox>,
+    pub block_private: bool,
 }
 
 impl Default for ApiConfig {
@@ -56,6 +63,8 @@ impl Default for ApiConfig {
         Self {
             tokens: Vec::new(),
             stream_poll: Duration::from_secs(5),
+            secrets: None,
+            block_private: false,
         }
     }
 }
@@ -69,6 +78,8 @@ impl AppState {
             shutdown,
             stream_poll: cfg.stream_poll,
             token_hashes: Arc::new(cfg.tokens.iter().map(|t| sha256(t.as_bytes())).collect()),
+            secrets: cfg.secrets.clone(),
+            block_private: cfg.block_private,
         }
     }
 }
@@ -88,6 +99,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
     tags(
         (name = "contracts", description = "Contract registration and specs"),
         (name = "events", description = "Event queries and live streams"),
+        (name = "webhooks", description = "Webhook subscriptions, delivery log and replay"),
         (name = "system", description = "Health"),
     )
 )]
@@ -114,6 +126,12 @@ fn api_routes() -> (axum::Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(contracts::wasm_spec))
         .routes(routes!(events::list))
         .routes(routes!(events::stream))
+        .routes(routes!(webhooks::create, webhooks::list))
+        .routes(routes!(webhooks::get, webhooks::update, webhooks::remove))
+        .routes(routes!(webhooks::deliveries))
+        .routes(routes!(webhooks::dead_letters))
+        .routes(routes!(webhooks::replay_dead))
+        .routes(routes!(webhooks::replay))
         .split_for_parts()
 }
 
@@ -199,7 +217,9 @@ pub fn describe_metrics() {
 )]
 async fn health(State(st): State<AppState>) -> Response {
     let cursors = st.store.cursors().await;
-    let database = cursors.is_ok();
+    let queue = st.store.queue_depth().await;
+    let database = cursors.is_ok() && queue.is_ok();
+    let queue = queue.unwrap_or_default();
     let now = chrono::Utc::now();
     let networks = cursors
         .unwrap_or_default()
@@ -215,6 +235,10 @@ async fn health(State(st): State<AppState>) -> Response {
         status: if database { "ok" } else { "degraded" }.into(),
         database,
         networks,
+        webhook_queue: WebhookQueue {
+            pending: queue.pending,
+            dead: queue.dead,
+        },
     };
     let code = if database {
         StatusCode::OK

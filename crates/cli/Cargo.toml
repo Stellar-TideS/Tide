@@ -15,6 +15,7 @@ tide-store.workspace = true
 tide-ingest.workspace = true
 tide-decode.workspace = true
 tide-api.workspace = true
+tide-webhooks.workspace = true
 hex.workspace = true
 tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
