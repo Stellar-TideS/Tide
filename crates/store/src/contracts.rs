@@ -2,18 +2,20 @@
 
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
-use tide_core::{ContractAddress, Executable, Network};
+use tide_core::{ContractAddress, Executable, Network, TopicFilter};
 
 use crate::{Result, Store, StoreError, parse_contract, parse_network, to_u32};
 
 /// A registered contract and what it currently runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WatchedContract {
     pub contract: ContractAddress,
     /// `None` until first resolved.
     pub executable: Option<Executable>,
     /// Ledger at which `executable` was last observed to change.
     pub executable_ledger: Option<u32>,
+    /// Only events matching one of these are indexed; empty means all.
+    pub topic_filters: Vec<TopicFilter>,
 }
 
 /// A contract's executable changing at a ledger.
@@ -24,8 +26,8 @@ pub struct ExecutableChange {
     pub ledger: u32,
 }
 
-const CONTRACT_COLUMNS: &str =
-    "contract_id, executable_kind, wasm_hash, external_owner, external_tag, executable_ledger";
+const CONTRACT_COLUMNS: &str = "contract_id, executable_kind, wasm_hash, external_owner, \
+     external_tag, executable_ledger, topic_filters";
 
 impl Store {
     pub async fn watched_contracts(&self, network: Network) -> Result<Vec<WatchedContract>> {
@@ -181,10 +183,13 @@ pub(crate) async fn record_executable(
 fn watched(r: &PgRow) -> Result<WatchedContract> {
     let c: String = r.try_get("contract_id")?;
     let ledger: Option<i64> = r.try_get("executable_ledger")?;
+    let filters: serde_json::Value = r.try_get("topic_filters")?;
     Ok(WatchedContract {
         contract: parse_contract(&c)?,
         executable: executable(r)?,
         executable_ledger: ledger.map(|l| to_u32(l, "executable_ledger")).transpose()?,
+        topic_filters: serde_json::from_value(filters)
+            .map_err(|e| StoreError::Corrupt(format!("topic_filters: {e}")))?,
     })
 }
 

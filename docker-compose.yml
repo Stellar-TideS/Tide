@@ -43,5 +43,20 @@ services:
       postgres:
         condition: service_healthy
 
+  tide-api:
+    profiles: [app]
+    build: .
+    command: ["serve", "--migrate"]
+    environment:
+      TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
+      TIDE_API_TOKENS: ${TIDE_API_TOKENS:-}
+      TIDE_LOG_FORMAT: json
+      RUST_LOG: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports: ["8080:8080", "9101:9101"]
+    depends_on:
+      tide:
+        condition: service_started
+
 volumes:
   pgdata:

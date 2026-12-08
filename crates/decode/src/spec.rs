@@ -114,6 +114,11 @@ impl ContractSpec {
         &self.entries
     }
 
+    /// Names of the events the spec declares.
+    pub fn event_names(&self) -> Vec<String> {
+        self.events.iter().map(|e| text(&e.name)).collect()
+    }
+
     pub fn has_events(&self) -> bool {
         !self.events.is_empty()
     }

@@ -13,6 +13,7 @@ tide-core = { path = "crates/core" }
 tide-decode = { path = "crates/decode" }
 tide-store = { path = "crates/store" }
 tide-ingest = { path = "crates/ingest" }
+tide-api = { path = "crates/api" }
 
 stellar-xdr = { version = "30.0.0", default-features = false, features = ["std", "alloc", "base64"] }
 stellar-strkey = "1.0.1"
@@ -31,6 +32,10 @@ hex = "0.4"
 sha2 = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
 rand = "0.9"
+axum = "0.8.9"
+utoipa = { version = "6.0.0", features = ["chrono"] }
+utoipa-axum = "0.3.0"
+futures = "0.3"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

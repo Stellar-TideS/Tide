@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use stellar_xdr::{ContractExecutable, Limits, WriteXdr};
-use tide_core::{ContractAddress, Executable};
+use tide_core::{ContractAddress, Executable, TopicFilter};
 use tide_decode::{ContractSpec, decode};
 use tide_store::{ExecutableChange, NewEvent, WatchedContract};
 
@@ -16,12 +16,18 @@ use crate::ledger::{Item, LedgerError, ParsedLedger, WatchSet, XDR_DEPTH_LIMIT, 
 pub struct ExecState {
     pub contracts: HashMap<[u8; 32], Executable>,
     pub tags: HashMap<(String, String), Option<[u8; 32]>>,
+    /// Registration topic filters; contracts absent here index every event.
+    pub filters: HashMap<[u8; 32], Vec<TopicFilter>>,
 }
 
 impl ExecState {
     pub fn from_watched(watched: &[WatchedContract]) -> Self {
         let mut s = Self::default();
         for w in watched {
+            if !w.topic_filters.is_empty() {
+                s.filters
+                    .insert(*w.contract.bytes(), w.topic_filters.clone());
+            }
             let Some(exec) = &w.executable else { continue };
             if let Executable::ExternalRef { owner, tag, hash } = exec {
                 s.tags.insert((owner.clone(), tag.clone()), *hash);
@@ -101,6 +107,12 @@ pub fn decode_page(
                         .and_then(Executable::wasm_hash);
                     let spec = wasm_hash.and_then(|h| specs.get(&h)).map(Arc::as_ref);
                     let d = decode(&raw.event, spec);
+                    if let Some(filters) = state.filters.get(&raw.contract) {
+                        let topics = d.topics.as_array().map(Vec::as_slice).unwrap_or_default();
+                        if !TopicFilter::any_matches(filters, topics) {
+                            continue;
+                        }
+                    }
                     let event_xdr =
                         raw.event
                             .to_xdr(Limits::depth(XDR_DEPTH_LIMIT))
@@ -259,6 +271,7 @@ mod tests {
             contract: ContractAddress::from_bytes(contract),
             executable: Some(exec),
             executable_ledger: Some(1),
+            topic_filters: Vec::new(),
         }]
     }
 
@@ -360,6 +373,33 @@ mod tests {
         assert_eq!(events[1].wasm_hash, Some(f.v2_hash));
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].executable.wasm_hash(), Some(f.v2_hash));
+    }
+
+    #[test]
+    fn registration_topic_filters_drop_non_matching_events() {
+        let f = fx();
+        let mut w = watched(f.contract, Executable::Wasm { hash: f.v1_hash });
+        // Only ConfigSet (topics "cfg", "set", version) and the legacy mint.
+        w[0].topic_filters =
+            serde_json::from_value(serde_json::json!([["cfg", "set", "*"], ["mint", "**"]]))
+                .unwrap();
+        let mut state = ExecState::from_watched(&w);
+        let ledgers = parse(
+            &state,
+            &w,
+            vec![FixtureTx {
+                hash: [1; 32],
+                op_events: vec![f.v1_events.clone()],
+                ..Default::default()
+            }],
+        );
+        let (events, _) = decode_page(&ledgers, &mut state, &f.specs).unwrap();
+        let got: Vec<_> = events
+            .iter()
+            .map(|e| (e.event_index, e.name.as_deref()))
+            .collect();
+        // Indexes keep their unfiltered positions.
+        assert_eq!(got, vec![(2, Some("cfg")), (4, Some("mint"))]);
     }
 
     #[test]

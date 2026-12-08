@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
+use tide_api::{ApiConfig, AppState};
 use tide_core::{ContractAddress, Executable, Network};
 use tide_decode::ContractSpec;
 use tide_ingest::rpc::RpcClient;
@@ -46,6 +47,10 @@ enum Command {
     Contracts(ContractsCmd),
     /// Run live ingestion for every network with an RPC URL.
     Ingest(IngestArgs),
+    /// Serve the HTTP API (queries, live SSE stream, OpenAPI at /openapi.json).
+    Serve(ServeArgs),
+    /// Print the OpenAPI document.
+    Openapi,
     /// Print recent events as JSON lines, newest first.
     Events {
         network: Network,
@@ -73,6 +78,28 @@ enum ContractsCmd {
         network: Network,
         contract: ContractAddress,
     },
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    #[arg(long, env = "TIDE_API_ADDR", default_value = "0.0.0.0:8080")]
+    addr: SocketAddr,
+    /// Comma-separated bearer tokens. Unset disables authentication.
+    #[arg(
+        long,
+        env = "TIDE_API_TOKENS",
+        value_delimiter = ',',
+        hide_env_values = true
+    )]
+    tokens: Vec<String>,
+    /// Stream re-query interval when no notification arrives.
+    #[arg(long, env = "TIDE_STREAM_POLL_MS", default_value_t = 5000)]
+    stream_poll_ms: u64,
+    #[arg(long, env = "TIDE_API_METRICS_ADDR", default_value = "0.0.0.0:9101")]
+    metrics_addr: SocketAddr,
+    /// Apply migrations before starting.
+    #[arg(long, env = "TIDE_MIGRATE")]
+    migrate: bool,
 }
 
 #[derive(Args)]
@@ -125,6 +152,10 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Command::Openapi = cli.command {
+        println!("{}", tide_api::openapi().to_pretty_json()?);
+        return Ok(());
+    }
     let url = cli
         .database_url
         .context("set --database-url or TIDE_DATABASE_URL")?;
@@ -168,6 +199,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Ingest(args) => ingest(store, args).await?,
+        Command::Serve(args) => serve(store, args).await?,
+        Command::Openapi => {}
     }
     Ok(())
 }
@@ -296,6 +329,40 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
         bail!("ingestion stopped with errors");
     }
     info!("ingestion stopped cleanly");
+    Ok(())
+}
+
+async fn serve(store: Store, args: ServeArgs) -> anyhow::Result<()> {
+    if args.migrate {
+        store.migrate().await?;
+    }
+    telemetry::init_metrics(args.metrics_addr)?;
+    tide_api::describe_metrics();
+    let tokens: Vec<String> = args
+        .tokens
+        .into_iter()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        warn!("TIDE_API_TOKENS is not set: the API accepts unauthenticated requests");
+    }
+    let cfg = ApiConfig {
+        tokens,
+        stream_poll: Duration::from_millis(args.stream_poll_ms),
+    };
+    let cancel = CancellationToken::new();
+    let state = AppState::new(Arc::new(store), &cfg, cancel.clone());
+    let listener = tokio::net::TcpListener::bind(args.addr)
+        .await
+        .with_context(|| format!("bind {}", args.addr))?;
+    info!(addr = %args.addr, metrics = %args.metrics_addr, "serving API");
+    let server = tokio::spawn(tide_api::serve(listener, state));
+    shutdown_signal().await;
+    info!("shutdown requested");
+    cancel.cancel();
+    server.await??;
+    info!("API stopped");
     Ok(())
 }
 

@@ -11,7 +11,12 @@ use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use tide_core::{ContractAddress, EventStage, Network};
 
 mod contracts;
+mod events;
 pub use contracts::{ExecutableChange, WatchedContract};
+pub use events::{EventQuery, Order};
+
+/// Postgres channel notified with the network name when new events commit.
+pub const NOTIFY_CHANNEL: &str = "tide_events";
 
 /// Ledgers per `events` partition (about two months of mainnet at ~5 s per ledger).
 pub const PARTITION_SIZE: u32 = 1_000_000;
@@ -95,6 +100,18 @@ pub struct StoredEvent {
     pub spec_event: Option<String>,
     /// Hex wasm hash the event was decoded with.
     pub wasm_hash: Option<String>,
+    /// Raw `ContractEvent` XDR, when requested.
+    pub event_xdr: Option<Vec<u8>>,
+}
+
+impl StoredEvent {
+    pub fn position(&self) -> tide_core::EventPosition {
+        tide_core::EventPosition {
+            ledger: self.ledger,
+            tx_index: self.tx_index,
+            event_index: self.event_index,
+        }
+    }
 }
 
 pub struct Store {
@@ -138,6 +155,29 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Registers a contract or replaces its topic filters. Returns true if newly registered.
+    pub async fn register_contract(
+        &self,
+        network: Network,
+        contract: &ContractAddress,
+        filters: &[tide_core::TopicFilter],
+    ) -> Result<bool> {
+        let filters = serde_json::to_value(filters)
+            .map_err(|e| StoreError::Corrupt(format!("encode topic filters: {e}")))?;
+        let created: bool = sqlx::query_scalar(
+            "INSERT INTO contracts (network, contract_id, topic_filters) VALUES ($1, $2, $3)
+             ON CONFLICT (network, contract_id)
+             DO UPDATE SET topic_filters = EXCLUDED.topic_filters, updated_at = now()
+             RETURNING (xmax = 0)",
+        )
+        .bind(network.as_str())
+        .bind(contract.as_str())
+        .bind(filters)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(created)
     }
 
     /// Unregisters a contract. Returns false if it was not registered. Stored events stay.
@@ -228,6 +268,14 @@ impl Store {
             return Err(StoreError::CursorConflict { network });
         }
 
+        if !events.is_empty() {
+            // Delivered on commit; wakes live streams.
+            sqlx::query("SELECT pg_notify($1, $2)")
+                .bind(NOTIFY_CHANNEL)
+                .bind(network.as_str())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         if !created.is_empty()
             && let Ok(mut known) = self.partitions.lock()
@@ -244,21 +292,38 @@ impl Store {
         contract: Option<&ContractAddress>,
         limit: u32,
     ) -> Result<Vec<StoredEvent>> {
+        let q = EventQuery {
+            contract: contract.cloned(),
+            order: Order::Desc,
+            limit,
+            ..EventQuery::new(network)
+        };
+        self.query_events(&q).await
+    }
+
+    /// Every network's cursor.
+    pub async fn cursors(&self) -> Result<Vec<(Network, Cursor)>> {
         let rows = sqlx::query(
-            "SELECT network, ledger, tx_index, event_index, op_index, stage, contract_id,
-                    tx_hash, tx_successful, close_time, event_type, name, topics, data, decode_mode,
-                    fields, spec_event, wasm_hash
-             FROM events
-             WHERE network = $1 AND ($2::text IS NULL OR contract_id = $2)
-             ORDER BY ledger DESC, tx_index DESC, event_index DESC
-             LIMIT $3",
+            "SELECT network, ledger, ledger_hash, close_time FROM ingest_cursors ORDER BY network",
         )
-        .bind(network.as_str())
-        .bind(contract.map(ContractAddress::as_str))
-        .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(stored_event).collect()
+        rows.iter()
+            .map(|r| {
+                let n: String = r.try_get("network")?;
+                let hash: Vec<u8> = r.try_get("ledger_hash")?;
+                Ok((
+                    parse_network(&n)?,
+                    Cursor {
+                        ledger: to_u32(r.try_get("ledger")?, "ledger")?,
+                        hash: hash.try_into().map_err(|_| {
+                            StoreError::Corrupt("ledger_hash is not 32 bytes".into())
+                        })?,
+                        close_time: r.try_get("close_time")?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Creates any missing partitions for the events' ledgers inside `tx`.
@@ -349,7 +414,7 @@ async fn insert_events(
     Ok(())
 }
 
-fn stored_event(r: &sqlx::postgres::PgRow) -> Result<StoredEvent> {
+pub(crate) fn stored_event(r: &sqlx::postgres::PgRow) -> Result<StoredEvent> {
     let network: String = r.try_get("network")?;
     let tx_hash: Vec<u8> = r.try_get("tx_hash")?;
     let op_index: Option<i32> = r.try_get("op_index")?;
@@ -374,6 +439,7 @@ fn stored_event(r: &sqlx::postgres::PgRow) -> Result<StoredEvent> {
         wasm_hash: r
             .try_get::<Option<Vec<u8>>, _>("wasm_hash")?
             .map(hex::encode),
+        event_xdr: r.try_get("event_xdr")?,
     })
 }
 

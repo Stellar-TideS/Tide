@@ -14,8 +14,9 @@ tide-core.workspace = true
 tide-store.workspace = true
 tide-ingest.workspace = true
 tide-decode.workspace = true
+tide-api.workspace = true
 hex.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 clap.workspace = true
 anyhow.workspace = true
