@@ -12,6 +12,7 @@ use crate::extract::ApiJson;
 use crate::models::{
     ContractDto, ContractSpecDto, ExecutableChangeDto, ExecutableDto, RegisterContract, WasmSpecDto,
 };
+use crate::tenancy::Caller;
 
 pub(crate) fn parse_network(s: &str) -> ApiResult<Network> {
     s.parse()
@@ -38,11 +39,13 @@ fn parse_hash(s: &str) -> ApiResult<[u8; 32]> {
         (status = 201, description = "Registered", body = ContractDto),
         (status = 200, description = "Already registered; topic filters replaced", body = ContractDto),
         (status = 400, body = ErrorBody),
+        (status = 403, description = "Plan contract limit reached", body = ErrorBody),
     ),
     security(("bearer" = []))
 )]
 pub async fn register(
     State(st): State<AppState>,
+    c: Caller,
     ApiJson(req): ApiJson<RegisterContract>,
 ) -> ApiResult<(StatusCode, Json<ContractDto>)> {
     let network = parse_network(&req.network)?;
@@ -54,14 +57,24 @@ pub async fn register(
     if req.start_ledger == Some(0) {
         return Err(ApiError::BadRequest("start_ledger must be positive".into()));
     }
+    if st
+        .store
+        .tenant_contract(c.id(), network, &contract)
+        .await?
+        .is_none()
+    {
+        let (have, _) = st.store.tenant_counts(c.id()).await?;
+        Caller::check_count("contracts", have, c.tenant.plan.max_contracts)?;
+    }
     let created = st
         .store
-        .register_contract(network, &contract, &req.topic_filters)
+        .register_contract(c.id(), network, &contract, &req.topic_filters)
         .await?;
     let backfill_job = match req.start_ledger {
         Some(from) => Some(
             st.store
                 .create_backfill(&tide_store::NewBackfill {
+                    tenant_id: c.id(),
                     network,
                     contract: contract.clone(),
                     from_ledger: from,
@@ -75,7 +88,7 @@ pub async fn register(
     };
     let w = st
         .store
-        .contract(network, &contract)
+        .tenant_contract(c.id(), network, &contract)
         .await?
         .ok_or_else(|| ApiError::NotFound("contract vanished after registration".into()))?;
     let status = if created {
@@ -94,8 +107,8 @@ pub async fn register(
     responses((status = 200, body = Vec<ContractDto>)),
     security(("bearer" = []))
 )]
-pub async fn list(State(st): State<AppState>) -> ApiResult<Json<Vec<ContractDto>>> {
-    let all = st.store.list_contracts().await?;
+pub async fn list(State(st): State<AppState>, c: Caller) -> ApiResult<Json<Vec<ContractDto>>> {
+    let all = st.store.tenant_contracts(c.id(), None).await?;
     Ok(Json(
         all.iter().map(|(n, w)| ContractDto::new(*n, w)).collect(),
     ))
@@ -110,13 +123,14 @@ pub async fn list(State(st): State<AppState>) -> ApiResult<Json<Vec<ContractDto>
 )]
 pub async fn get(
     State(st): State<AppState>,
+    c: Caller,
     Path((network, contract_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ContractDto>> {
     let network = parse_network(&network)?;
     let contract = parse_contract(&contract_id)?;
     let w = st
         .store
-        .contract(network, &contract)
+        .tenant_contract(c.id(), network, &contract)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{contract} is not registered on {network}")))?;
     Ok(Json(ContractDto::new(network, &w)))
@@ -131,11 +145,12 @@ pub async fn get(
 )]
 pub async fn remove(
     State(st): State<AppState>,
+    c: Caller,
     Path((network, contract_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     let network = parse_network(&network)?;
     let contract = parse_contract(&contract_id)?;
-    if st.store.remove_contract(network, &contract).await? {
+    if st.store.remove_contract(c.id(), network, &contract).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::NotFound(format!(
@@ -153,13 +168,14 @@ pub async fn remove(
 )]
 pub async fn spec(
     State(st): State<AppState>,
+    c: Caller,
     Path((network, contract_id)): Path<(String, String)>,
 ) -> ApiResult<Json<ContractSpecDto>> {
     let network = parse_network(&network)?;
     let contract = parse_contract(&contract_id)?;
     let w = st
         .store
-        .contract(network, &contract)
+        .tenant_contract(c.id(), network, &contract)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{contract} is not registered on {network}")))?;
     let spec = match w.executable.as_ref().and_then(Executable::wasm_hash) {

@@ -71,7 +71,9 @@ To run Tide in Docker against public testnet, set `TIDE_SECRET_KEY` (for example
 | `TIDE_BACKFILL_METRICS_ADDR` | `0.0.0.0:9103` | Backfill runner Prometheus endpoint |
 | `TIDE_METRICS_ADDR` | `0.0.0.0:9100` | Ingester Prometheus endpoint, `/metrics` |
 | `TIDE_API_ADDR` | `0.0.0.0:8080` | API listen address |
-| `TIDE_API_TOKENS` | (unset) | Comma-separated bearer tokens for `/v1`. Unset means no authentication (logged as a warning) |
+| `TIDE_API_TOKENS` | (unset) | Comma-separated bearer tokens for `/v1` in single-tenant mode. Unset means no authentication (logged as a warning) |
+| `TIDE_MULTI_TENANT` | `false` | Hosted mode: `/v1` accepts only tenant API keys, scopes everything to the key's tenant, and applies plan quotas and rate limits. See [Tenants](#tenants-quotas-and-metering) |
+| `TIDE_RETENTION_INTERVAL_SECS` | 3600 | How often the ingester deletes events past retention; 0 disables |
 | `TIDE_STREAM_POLL_MS` | 5000 | How often an idle stream re-checks the database if no notification arrives |
 | `TIDE_API_METRICS_ADDR` | `0.0.0.0:9101` | API Prometheus endpoint |
 | `TIDE_SECRET_KEY` | (unset) | 32-byte key, as 64 hex characters or base64, that encrypts webhook secrets at rest. API and worker need the same key. Without it the API answers 503 on `/v1/webhooks` and the worker refuses to start |
@@ -112,6 +114,7 @@ Ingest metrics are labelled by `network`.
 | `tide_webhook_attempt_seconds` | Delivery attempt duration |
 | `tide_webhook_queue_pending`, `tide_webhook_queue_dead` | Deliveries waiting, and dead-lettered (also in `GET /health`) |
 | `tide_webhook_disabled_total` | Subscriptions disabled by the worker |
+| `tide_retention_deleted_events_total` | Events deleted past retention |
 
 ### Failure behaviour
 
@@ -222,8 +225,9 @@ An event's position is `(ledger, tx_index, event_index)`. Event indexes are coun
 | `GET /v1/events/stream` | Live events as Server-Sent Events |
 | `/v1/webhooks…` | Webhook subscriptions, delivery log, dead letters and replay (see [Webhooks](#webhooks)) |
 | `/v1/backfills…` | Backfill jobs (see [Backfill](#backfill)) |
+| `GET /v1/account`, `GET /v1/usage`, `/v1/keys…` | The caller's tenant, plan, usage and API keys (see [Tenants](#tenants-quotas-and-metering)) |
 
-Requests under `/v1` need `Authorization: Bearer <token>` when `TIDE_API_TOKENS` is set. Errors are JSON: `{"error": {"code": "bad_request", "message": "..."}}`.
+Requests under `/v1` need `Authorization: Bearer <token>` when `TIDE_API_TOKENS` is set (or a tenant API key in [multi-tenant mode](#tenants-quotas-and-metering)). Errors are JSON: `{"error": {"code": "bad_request", "message": "..."}}`. Codes: `bad_request` (400), `unauthorized` (401), `forbidden` and `quota_exceeded` (403), `not_found` (404), `rate_limited` and `quota_exceeded` (429), `unavailable` (503), `internal` (500).
 
 ```sh
 H='Authorization: Bearer devtoken'
@@ -410,6 +414,74 @@ Without `to_ledger`, a job ends just before **`live_from`**, the first ledger li
 
 - **Chain anchoring.** A job checks that its ledgers chain to each other. Their link to the live chain isn't checked, because Tide stores only the cursor's hash. Gap filling during live ingestion *is* chained to the cursor.
 - **Code that can't be found.** Code archived on RPC and not uploaded inside the range can't be found, and its events decode as `token` or `generic`.
+
+## Tenants, quotas and metering
+
+Tide runs in one of two modes.
+
+- **Single-tenant (default, self-hosted).** Everything belongs to the built-in tenant `default`, on the plan `unlimited`. `TIDE_API_TOKENS` authenticates as before. There are no limits and no billing. Indexed and backfilled events are still counted, which is harmless.
+- **Multi-tenant (`TIDE_MULTI_TENANT=true`, hosted).** `/v1` accepts only tenant API keys. Each key sees only its tenant's contracts, events, webhooks and backfill jobs; another tenant's ids answer 404. Plan quotas and rate limits apply, and API requests are metered.
+
+### Operating
+
+```sh
+tide plans set starter --max-contracts 10 --max-webhooks 10 \
+  --max-events-per-month 1000000 --rate-limit-per-sec 20 --rate-limit-burst 40 --retention-days 30
+tide tenants create acme --plan starter            # --retention-days overrides the plan's
+tide keys create acme --name ci                    # prints the key once
+tide contracts add testnet C… --tenant acme
+tide tenants set acme --plan pro | --suspend | --activate | --retention-days 90 | --clear-retention
+tide tenants usage acme --months 3                 # for billing
+tide keys list acme; tide keys revoke <id>
+```
+
+A plan limit left out is unlimited. `tide plans set` replaces the whole plan.
+
+### API keys
+
+Keys look like `tide_<12 hex>_<secret>`. Only the SHA-256 of the key is stored, and the key is looked up by its prefix. Tenants manage their own keys with `GET`/`POST /v1/keys` and `DELETE /v1/keys/{id}`. The key is shown only in the `POST` response.
+
+Each API process caches a verified key and its tenant for up to 30 seconds. So a revocation, suspension or plan change takes up to 30 seconds to apply on other API processes. A revocation through the API applies at once on the process that served it.
+
+### Registrations
+
+Tenants register contracts independently, each with its own topic filters. Tide indexes a contract once, with the union of all its tenants' filters (every event if any tenant has none). It stops watching the contract when the last tenant removes it.
+
+A tenant's topic filters decide what it is metered for and what its webhooks can receive. Queries and streams return every stored event of the tenant's contracts, which can include events indexed for another tenant's wider filters.
+
+### Quotas
+
+| Limit | Enforcement |
+|---|---|
+| `max_contracts`, `max_webhooks` | Checked when one is created: 403 `quota_exceeded` |
+| `max_events_per_month` | Counts `events_indexed` + `events_backfilled` in the current calendar month (UTC). Once reached, `GET /v1/events` and the stream answer 429 `quota_exceeded`, webhook replays are refused, the tenant's new events are not queued for its webhooks, and its backfill jobs wait. Contract, webhook and key management keep working. Everything resumes on the 1st, or when the plan changes |
+| `rate_limit_per_sec`, `rate_limit_burst` | Token bucket per tenant, per API process. Over the limit: 429 `rate_limited` with `Retry-After` |
+| `retention_days` | See below |
+
+Quotas are soft at the edges. The page that crosses the monthly quota is still delivered. Concurrent creates can pass the count check together. The stream checks the quota when it connects. Usage keeps being counted past the quota, so overage can be billed.
+
+A suspended tenant's requests get 403 `forbidden`. Its webhooks are neither queued nor delivered, and its backfill jobs wait.
+
+### Metering
+
+`usage_counters` holds one row per tenant, month and metric. It is updated in the same transaction as the work it counts:
+
+| Metric | Counted when |
+|---|---|
+| `events_indexed` | A live page commits: one per stored event matching one of the tenant's registrations (its own filters) |
+| `events_backfilled` | A page of the tenant's backfill job commits |
+| `webhook_deliveries` | A delivery to one of the tenant's webhooks succeeds |
+| `api_requests` | Multi-tenant mode only. Buffered in each API process and written every 5 s and at shutdown |
+
+`GET /v1/account` returns the plan, its limits, the counts of contracts and webhooks, and this month's usage. `GET /v1/usage?from=YYYY-MM&to=YYYY-MM` returns usage by month (default: the last 12 months).
+
+### Retention
+
+A tenant's retention is its own `retention_days`, else its plan's, else unlimited.
+
+- **Queries and streams.** They never return events older than the caller's retention.
+- **Deletion.** `tide ingest` deletes, every `TIDE_RETENTION_INTERVAL_SECS` and in batches of 10,000, events past the retention of **every** tenant that registers their contract. One tenant that keeps a contract forever keeps its events.
+- **Unregistered contracts.** Events of contracts no tenant registers any more are kept, so a tenant that registers the contract again sees its history.
 
 ## Storage
 

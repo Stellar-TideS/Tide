@@ -12,6 +12,7 @@ use crate::AppState;
 use crate::contracts::{parse_contract, parse_network};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::extract::{ApiJson, ApiQuery};
+use crate::tenancy::Caller;
 
 const MAX_PAGE: u32 = 500;
 
@@ -101,10 +102,12 @@ pub struct ListParams {
     pub limit: Option<u32>,
 }
 
-async fn load(st: &AppState, id: i64) -> ApiResult<BackfillJob> {
+/// A job of the caller's tenant.
+async fn load(st: &AppState, c: &Caller, id: i64) -> ApiResult<BackfillJob> {
     st.store
         .backfill(id)
         .await?
+        .filter(|j| j.tenant_id == c.id())
         .ok_or_else(|| ApiError::NotFound(format!("backfill job {id} not found")))
 }
 
@@ -117,6 +120,7 @@ async fn load(st: &AppState, id: i64) -> ApiResult<BackfillJob> {
 )]
 pub async fn create(
     State(st): State<AppState>,
+    c: Caller,
     ApiJson(req): ApiJson<CreateBackfill>,
 ) -> ApiResult<(StatusCode, Json<BackfillDto>)> {
     let network = parse_network(&req.network)?;
@@ -129,7 +133,12 @@ pub async fn create(
             "to_ledger is before from_ledger".into(),
         ));
     }
-    if st.store.contract(network, &contract).await?.is_none() {
+    if st
+        .store
+        .tenant_contract(c.id(), network, &contract)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::BadRequest(format!(
             "{contract} is not registered on {network}"
         )));
@@ -137,6 +146,7 @@ pub async fn create(
     let job = st
         .store
         .create_backfill(&NewBackfill {
+            tenant_id: c.id(),
             network,
             contract,
             from_ledger: req.from_ledger,
@@ -156,6 +166,7 @@ pub async fn create(
 )]
 pub async fn list(
     State(st): State<AppState>,
+    c: Caller,
     ApiQuery(p): ApiQuery<ListParams>,
 ) -> ApiResult<Json<Vec<BackfillDto>>> {
     let network = p.network.as_deref().map(parse_network).transpose()?;
@@ -165,7 +176,10 @@ pub async fn list(
             "limit must be between 1 and {MAX_PAGE}"
         )));
     }
-    let jobs = st.store.backfills(network, p.before, limit).await?;
+    let jobs = st
+        .store
+        .backfills(Some(c.id()), network, p.before, limit)
+        .await?;
     Ok(Json(jobs.into_iter().map(Into::into).collect()))
 }
 
@@ -176,8 +190,12 @@ pub async fn list(
     responses((status = 200, body = BackfillDto), (status = 404, body = ErrorBody)),
     security(("bearer" = []))
 )]
-pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<BackfillDto>> {
-    Ok(Json(load(&st, id).await?.into()))
+pub async fn get(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<BackfillDto>> {
+    Ok(Json(load(&st, &c, id).await?.into()))
 }
 
 /// Cancel a pending or running job. Pages already stored are kept.
@@ -189,8 +207,10 @@ pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<J
 )]
 pub async fn cancel(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<BackfillDto>> {
+    load(&st, &c, id).await?;
     let job = st
         .store
         .cancel_backfill(id)
@@ -212,9 +232,10 @@ pub async fn cancel(
 )]
 pub async fn retry(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<BackfillDto>> {
-    let job = load(&st, id).await?;
+    let job = load(&st, &c, id).await?;
     if !matches!(
         job.status,
         tide_store::JobStatus::Failed | tide_store::JobStatus::Cancelled

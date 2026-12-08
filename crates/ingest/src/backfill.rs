@@ -218,8 +218,15 @@ impl Backfiller {
         let Some(src) = self.sources.get(&net) else {
             return Ok(Stop::Wait("no source for this network"));
         };
-        let Some(watched) = self.store.contract(net, &job.contract).await? else {
-            return Ok(Stop::Fatal("contract is no longer registered".into()));
+        // The job indexes what its tenant registered, with the tenant's topic filters.
+        let Some(watched) = self
+            .store
+            .tenant_contract(job.tenant_id, net, &job.contract)
+            .await?
+        else {
+            return Ok(Stop::Fatal(
+                "contract is no longer registered by the job's tenant".into(),
+            ));
         };
         let resolver = Resolver::new(src.rpc.clone(), self.store.clone());
 

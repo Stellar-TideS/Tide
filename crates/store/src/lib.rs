@@ -14,11 +14,16 @@ mod backfill;
 mod contracts;
 mod events;
 mod json;
+mod tenants;
 mod webhooks;
 pub use backfill::{BackfillJob, BackfillPage, JobCounts, JobStatus, NewBackfill, Redecoded};
 pub use contracts::{ExecutableChange, WatchedContract};
 pub use events::{EventQuery, Order};
 pub use json::EventDto;
+pub use tenants::{
+    ApiKey, DEFAULT_TENANT, EVENT_METRICS, Metric, Plan, Tenant, TenantStatus, TenantUpdate,
+    period_of,
+};
 pub use webhooks::{
     AttemptLog, AttemptRecord, EncryptedSecret, Lease, LeaseLost, NewSubscription, OutboxItem,
     Outcome, QueueDepth, Subscription, SubscriptionStatus, SubscriptionUpdate,
@@ -154,53 +159,11 @@ impl Store {
         Ok(())
     }
 
-    /// Registers a contract. Returns false if it was already registered.
+    /// Registers a contract for the default tenant, indexing every event. Returns false
+    /// if it was already registered there.
     pub async fn add_contract(&self, network: Network, contract: &ContractAddress) -> Result<bool> {
-        let r = sqlx::query(
-            "INSERT INTO contracts (network, contract_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(network.as_str())
-        .bind(contract.as_str())
-        .execute(&self.pool)
-        .await?;
-        Ok(r.rows_affected() == 1)
-    }
-
-    /// Registers a contract or replaces its topic filters. Returns true if newly registered.
-    pub async fn register_contract(
-        &self,
-        network: Network,
-        contract: &ContractAddress,
-        filters: &[tide_core::TopicFilter],
-    ) -> Result<bool> {
-        let filters = serde_json::to_value(filters)
-            .map_err(|e| StoreError::Corrupt(format!("encode topic filters: {e}")))?;
-        let created: bool = sqlx::query_scalar(
-            "INSERT INTO contracts (network, contract_id, topic_filters) VALUES ($1, $2, $3)
-             ON CONFLICT (network, contract_id)
-             DO UPDATE SET topic_filters = EXCLUDED.topic_filters, updated_at = now()
-             RETURNING (xmax = 0)",
-        )
-        .bind(network.as_str())
-        .bind(contract.as_str())
-        .bind(filters)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(created)
-    }
-
-    /// Unregisters a contract. Returns false if it was not registered. Stored events stay.
-    pub async fn remove_contract(
-        &self,
-        network: Network,
-        contract: &ContractAddress,
-    ) -> Result<bool> {
-        let r = sqlx::query("DELETE FROM contracts WHERE network = $1 AND contract_id = $2")
-            .bind(network.as_str())
-            .bind(contract.as_str())
-            .execute(&self.pool)
-            .await?;
-        Ok(r.rows_affected() == 1)
+        self.register_contract(DEFAULT_TENANT, network, contract, &[])
+            .await
     }
 
     pub async fn cursor(&self, network: Network) -> Result<Option<Cursor>> {
@@ -261,6 +224,7 @@ impl Store {
             contracts::record_executable(&mut tx, network, c, "ledger").await?;
         }
         let queued = webhooks::enqueue(&mut tx, network, events).await?;
+        tenants::meter_events(&mut tx, network, events).await?;
 
         let moved = match prev {
             None => sqlx::query(

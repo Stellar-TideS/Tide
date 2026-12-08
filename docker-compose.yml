@@ -52,6 +52,7 @@ services:
     environment:
       TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
       TIDE_API_TOKENS: ${TIDE_API_TOKENS:-}
+      TIDE_MULTI_TENANT: ${TIDE_MULTI_TENANT:-false}
       TIDE_SECRET_KEY: ${TIDE_SECRET_KEY:-}
       TIDE_WEBHOOK_BLOCK_PRIVATE: ${TIDE_WEBHOOK_BLOCK_PRIVATE:-false}
       TIDE_LOG_FORMAT: json

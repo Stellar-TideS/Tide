@@ -73,6 +73,7 @@ impl Env {
         let sub = self
             .store
             .create_subscription(&NewSubscription {
+                tenant_id: tide_store::DEFAULT_TENANT,
                 network: Network::Testnet,
                 contract: c.clone(),
                 url: url.to_owned(),

@@ -56,6 +56,15 @@ enum Command {
     /// Backfill jobs: index past events from the data lake.
     #[command(subcommand)]
     Backfill(BackfillCmd),
+    /// Plans: quotas and limits that tenants subscribe to.
+    #[command(subcommand)]
+    Plans(PlansCmd),
+    /// Tenants of a hosted (multi-tenant) deployment.
+    #[command(subcommand)]
+    Tenants(TenantsCmd),
+    /// Tenant API keys.
+    #[command(subcommand)]
+    Keys(KeysCmd),
     /// Print the OpenAPI document.
     Openapi,
     /// Print recent events as JSON lines, newest first.
@@ -70,16 +79,25 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ContractsCmd {
+    /// Register a contract for a tenant, indexing all its events.
     Add {
         network: Network,
         contract: ContractAddress,
+        #[arg(long, default_value = "default")]
+        tenant: String,
     },
+    /// Unregister a contract for a tenant.
     Remove {
         network: Network,
         contract: ContractAddress,
+        #[arg(long, default_value = "default")]
+        tenant: String,
     },
-    /// List contracts and the code they run.
-    List,
+    /// List a tenant's contracts and the code they run.
+    List {
+        #[arg(long, default_value = "default")]
+        tenant: String,
+    },
     /// Print a contract's decoded spec and executable history as JSON.
     Spec {
         network: Network,
@@ -106,6 +124,10 @@ struct ServeArgs {
     metrics_addr: SocketAddr,
     #[command(flatten)]
     webhooks: WebhookSecurity,
+    /// Hosted mode: authenticate tenant API keys and apply plan quotas and rate limits.
+    /// `TIDE_API_TOKENS` is then ignored.
+    #[arg(long, env = "TIDE_MULTI_TENANT")]
+    multi_tenant: bool,
     /// Apply migrations before starting.
     #[arg(long, env = "TIDE_MIGRATE")]
     migrate: bool,
@@ -179,6 +201,8 @@ enum BackfillCmd {
         /// Send the backfilled events to webhooks when the job is done.
         #[arg(long)]
         webhooks: bool,
+        #[arg(long, default_value = "default")]
+        tenant: String,
     },
     /// List jobs, newest first.
     List {
@@ -191,6 +215,83 @@ enum BackfillCmd {
     Cancel { id: i64 },
     /// Resume a failed or cancelled job.
     Retry { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum PlansCmd {
+    /// Create or replace a plan. Omitted limits are unlimited.
+    Set {
+        id: String,
+        #[arg(long)]
+        max_contracts: Option<u32>,
+        #[arg(long)]
+        max_webhooks: Option<u32>,
+        /// Events indexed plus backfilled per calendar month (UTC).
+        #[arg(long)]
+        max_events_per_month: Option<u64>,
+        /// API requests per second, per API process.
+        #[arg(long)]
+        rate_limit_per_sec: Option<u32>,
+        /// Requests allowed at once (default: the per-second rate).
+        #[arg(long)]
+        rate_limit_burst: Option<u32>,
+        /// Days of events kept and visible.
+        #[arg(long)]
+        retention_days: Option<u32>,
+    },
+    List,
+}
+
+#[derive(Subcommand)]
+enum TenantsCmd {
+    Create {
+        name: String,
+        #[arg(long, default_value = "unlimited")]
+        plan: String,
+        /// Overrides the plan's retention.
+        #[arg(long)]
+        retention_days: Option<u32>,
+    },
+    List,
+    /// Change a tenant's plan, retention or status.
+    Set {
+        name: String,
+        #[arg(long)]
+        plan: Option<String>,
+        #[arg(long, conflicts_with = "clear_retention")]
+        retention_days: Option<u32>,
+        /// Use the plan's retention again.
+        #[arg(long)]
+        clear_retention: bool,
+        /// Refuse API requests and pause webhooks and backfills.
+        #[arg(long, conflicts_with = "activate")]
+        suspend: bool,
+        #[arg(long)]
+        activate: bool,
+    },
+    /// Usage by month, for billing.
+    Usage {
+        name: String,
+        /// Months back from this one.
+        #[arg(long, default_value_t = 3)]
+        months: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Issue a key. It is printed once; only its hash is stored.
+    Create {
+        tenant: String,
+        #[arg(long, default_value = "")]
+        name: String,
+    },
+    List {
+        tenant: String,
+    },
+    Revoke {
+        id: i64,
+    },
 }
 
 /// Where ledgers come from, per network.
@@ -314,6 +415,9 @@ struct IngestArgs {
     poll_interval_ms: u64,
     #[arg(long, env = "TIDE_METRICS_ADDR", default_value = "0.0.0.0:9100")]
     metrics_addr: SocketAddr,
+    /// Seconds between deletions of events past every tenant's retention; 0 disables.
+    #[arg(long, env = "TIDE_RETENTION_INTERVAL_SECS", default_value_t = 3600)]
+    retention_interval_secs: u64,
     /// Apply migrations before starting.
     #[arg(long, env = "TIDE_MIGRATE")]
     migrate: bool,
@@ -389,6 +493,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Serve(args) => serve(store, args).await?,
         Command::Worker(args) => worker(store, args).await?,
         Command::Backfill(cmd) => backfill(store, cmd).await?,
+        Command::Plans(cmd) => plans(&store, cmd).await?,
+        Command::Tenants(cmd) => tenants(&store, cmd).await?,
+        Command::Keys(cmd) => keys(&store, cmd).await?,
         Command::Openapi => {}
     }
     Ok(())
@@ -396,22 +503,46 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
 
 async fn contracts(store: &Store, cmd: ContractsCmd) -> anyhow::Result<()> {
     match cmd {
-        ContractsCmd::Add { network, contract } => {
-            if store.add_contract(network, &contract).await? {
+        ContractsCmd::Add {
+            network,
+            contract,
+            tenant,
+        } => {
+            let t = tenant_named(store, &tenant).await?;
+            if store
+                .tenant_contract(t.id, network, &contract)
+                .await?
+                .is_none()
+            {
+                let (have, _) = store.tenant_counts(t.id).await?;
+                if t.plan.max_contracts.is_some_and(|m| have >= m) {
+                    bail!("tenant {tenant}'s plan allows {have} contracts");
+                }
+            }
+            if store
+                .register_contract(t.id, network, &contract, &[])
+                .await?
+            {
                 println!("added {contract} on {network}");
             } else {
                 println!("{contract} on {network} is already registered");
             }
         }
-        ContractsCmd::Remove { network, contract } => {
-            if store.remove_contract(network, &contract).await? {
+        ContractsCmd::Remove {
+            network,
+            contract,
+            tenant,
+        } => {
+            let t = tenant_named(store, &tenant).await?;
+            if store.remove_contract(t.id, network, &contract).await? {
                 println!("removed {contract} on {network}");
             } else {
                 println!("{contract} on {network} was not registered");
             }
         }
-        ContractsCmd::List => {
-            for (network, w) in store.list_contracts().await? {
+        ContractsCmd::List { tenant } => {
+            let t = tenant_named(store, &tenant).await?;
+            for (network, w) in store.tenant_contracts(t.id, None).await? {
                 let exec = w.executable.as_ref();
                 let kind = exec.map_or("unresolved", Executable::kind);
                 let wasm = exec
@@ -492,6 +623,13 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
         let token = cancel.child_token();
         tasks.spawn(async move { (network, ingester.run(token).await) });
     }
+    let retention = (args.retention_interval_secs > 0).then(|| {
+        tokio::spawn(retention_loop(
+            store.clone(),
+            Duration::from_secs(args.retention_interval_secs),
+            cancel.clone(),
+        ))
+    });
 
     let mut failed = false;
     tokio::select! {
@@ -503,6 +641,9 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
     cancel.cancel();
     while let Some(joined) = tasks.join_next().await {
         failed |= report(joined);
+    }
+    if let Some(r) = retention {
+        let _ = r.await;
     }
     if failed {
         bail!("ingestion stopped with errors");
@@ -551,15 +692,22 @@ async fn backfill(store: Store, cmd: BackfillCmd) -> anyhow::Result<()> {
             from,
             to,
             webhooks,
+            tenant,
         } => {
-            if store.contract(network, &contract).await?.is_none() {
-                bail!("{contract} is not registered on {network}");
+            let t = tenant_named(&store, &tenant).await?;
+            if store
+                .tenant_contract(t.id, network, &contract)
+                .await?
+                .is_none()
+            {
+                bail!("{contract} is not registered on {network} for tenant {tenant}");
             }
             if from == 0 || to.is_some_and(|t| t < from) {
                 bail!("the range must start at ledger 1 or later and end at or after --from");
             }
             let job = store
                 .create_backfill(&tide_store::NewBackfill {
+                    tenant_id: t.id,
                     network,
                     contract,
                     from_ledger: from,
@@ -570,12 +718,16 @@ async fn backfill(store: Store, cmd: BackfillCmd) -> anyhow::Result<()> {
             println!("queued backfill job {}", job.id);
         }
         BackfillCmd::List { network, limit } => {
-            for j in store.backfills(network, None, limit.clamp(1, 500)).await? {
+            for j in store
+                .backfills(None, network, None, limit.clamp(1, 500))
+                .await?
+            {
                 let to = j.to_ledger.map_or("live".into(), |t| t.to_string());
                 let next = j.next_ledger.map_or("-".into(), |n| n.to_string());
                 println!(
-                    "{}\t{}\t{}\t{}-{to}\tnext={next}\t{}\tevents={}\t{}",
+                    "{}\ttenant={}\t{}\t{}\t{}-{to}\tnext={next}\t{}\tevents={}\t{}",
                     j.id,
+                    j.tenant_id,
                     j.network,
                     j.contract,
                     j.from_ledger,
@@ -609,7 +761,11 @@ async fn serve(store: Store, args: ServeArgs) -> anyhow::Result<()> {
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
         .collect();
-    if tokens.is_empty() {
+    if args.multi_tenant {
+        if !tokens.is_empty() {
+            warn!("multi-tenant mode: TIDE_API_TOKENS is ignored; use tenant API keys");
+        }
+    } else if tokens.is_empty() {
         warn!("TIDE_API_TOKENS is not set: the API accepts unauthenticated requests");
     }
     let secrets = args.webhooks.secrets()?;
@@ -621,6 +777,7 @@ async fn serve(store: Store, args: ServeArgs) -> anyhow::Result<()> {
         stream_poll: Duration::from_millis(args.stream_poll_ms),
         secrets,
         block_private: args.webhooks.block_private,
+        multi_tenant: args.multi_tenant,
     };
     let cancel = CancellationToken::new();
     let state = AppState::new(Arc::new(store), &cfg, cancel.clone());
@@ -674,6 +831,191 @@ async fn worker(store: Store, args: WorkerArgs) -> anyhow::Result<()> {
     run.await??;
     listener.abort();
     info!("worker stopped");
+    Ok(())
+}
+
+/// Deletes events past retention, in batches, every `every`.
+async fn retention_loop(store: Arc<Store>, every: Duration, cancel: CancellationToken) {
+    loop {
+        loop {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match store.apply_retention(10_000).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    metrics::counter!("tide_retention_deleted_events_total").increment(n);
+                    info!(deleted = n, "deleted events past retention");
+                }
+                Err(e) => {
+                    warn!(error = %e, "retention pass failed");
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(every) => {}
+        }
+    }
+}
+
+async fn tenant_named(store: &Store, name: &str) -> anyhow::Result<tide_store::Tenant> {
+    store
+        .tenant_by_name(name)
+        .await?
+        .with_context(|| format!("no tenant named {name}"))
+}
+
+fn limit(v: Option<impl std::fmt::Display>) -> String {
+    v.map_or("unlimited".into(), |v| v.to_string())
+}
+
+async fn plans(store: &Store, cmd: PlansCmd) -> anyhow::Result<()> {
+    match cmd {
+        PlansCmd::Set {
+            id,
+            max_contracts,
+            max_webhooks,
+            max_events_per_month,
+            rate_limit_per_sec,
+            rate_limit_burst,
+            retention_days,
+        } => {
+            store
+                .upsert_plan(&tide_store::Plan {
+                    id: id.clone(),
+                    max_contracts,
+                    max_webhooks,
+                    max_events_per_month,
+                    rate_limit_per_sec,
+                    rate_limit_burst,
+                    retention_days,
+                })
+                .await?;
+            println!("plan {id} saved");
+        }
+        PlansCmd::List => {
+            println!("plan\tcontracts\twebhooks\tevents/month\treq/s\tburst\tretention days");
+            for p in store.plans().await? {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    p.id,
+                    limit(p.max_contracts),
+                    limit(p.max_webhooks),
+                    limit(p.max_events_per_month),
+                    limit(p.rate_limit_per_sec),
+                    limit(p.rate_limit_burst),
+                    limit(p.retention_days)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn tenants(store: &Store, cmd: TenantsCmd) -> anyhow::Result<()> {
+    match cmd {
+        TenantsCmd::Create {
+            name,
+            plan,
+            retention_days,
+        } => {
+            let t = store.create_tenant(&name, &plan, retention_days).await?;
+            println!("created tenant {} ({}) on plan {}", t.name, t.id, t.plan.id);
+        }
+        TenantsCmd::List => {
+            for t in store.tenants().await? {
+                println!(
+                    "{}\t{}\t{}\t{}\tretention={}",
+                    t.id,
+                    t.name,
+                    t.plan.id,
+                    t.status.as_str(),
+                    limit(t.retention_days())
+                );
+            }
+        }
+        TenantsCmd::Set {
+            name,
+            plan,
+            retention_days,
+            clear_retention,
+            suspend,
+            activate,
+        } => {
+            let t = tenant_named(store, &name).await?;
+            let u = tide_store::TenantUpdate {
+                plan: plan.as_deref(),
+                retention_days: if clear_retention {
+                    Some(None)
+                } else {
+                    retention_days.map(Some)
+                },
+                status: if suspend {
+                    Some(tide_store::TenantStatus::Suspended)
+                } else if activate {
+                    Some(tide_store::TenantStatus::Active)
+                } else {
+                    None
+                },
+            };
+            let t = store
+                .update_tenant(t.id, &u)
+                .await?
+                .context("tenant vanished")?;
+            println!(
+                "{}: plan {}, {}, retention {}",
+                t.name,
+                t.plan.id,
+                t.status.as_str(),
+                limit(t.retention_days())
+            );
+        }
+        TenantsCmd::Usage { name, months } => {
+            let t = tenant_named(store, &name).await?;
+            let to = tide_store::period_of(chrono::Utc::now());
+            let from = to
+                .checked_sub_months(chrono::Months::new(months))
+                .unwrap_or(to);
+            for (period, metric, n) in store.usage(t.id, from, to).await? {
+                println!("{}\t{metric}\t{n}", period.format("%Y-%m"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn keys(store: &Store, cmd: KeysCmd) -> anyhow::Result<()> {
+    match cmd {
+        KeysCmd::Create { tenant, name } => {
+            let t = tenant_named(store, &tenant).await?;
+            let (k, key) = store.create_api_key(t.id, &name).await?;
+            eprintln!(
+                "key {} for tenant {}; store it now, it is not shown again:",
+                k.id, t.name
+            );
+            println!("{key}");
+        }
+        KeysCmd::List { tenant } => {
+            let t = tenant_named(store, &tenant).await?;
+            for k in store.api_keys(t.id).await? {
+                let state = match (k.revoked_at, k.last_used_at) {
+                    (Some(r), _) => format!("revoked {r}"),
+                    (None, Some(u)) => format!("last used {u}"),
+                    (None, None) => "never used".into(),
+                };
+                println!("{}\ttide_{}_…\t{}\t{state}", k.id, k.prefix, k.name);
+            }
+        }
+        KeysCmd::Revoke { id } => {
+            if store.revoke_api_key(id, None).await? {
+                println!("revoked key {id}; servers stop accepting it within 30 seconds");
+            } else {
+                bail!("no active key {id}");
+            }
+        }
+    }
     Ok(())
 }
 

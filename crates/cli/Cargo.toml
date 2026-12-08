@@ -28,7 +28,9 @@ tracing-opentelemetry.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
+metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+chrono.workspace = true
 
 [lints]
 workspace = true

@@ -16,6 +16,7 @@ use crate::AppState;
 use crate::contracts::{parse_contract, parse_network};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::extract::{ApiJson, ApiQuery};
+use crate::tenancy::Caller;
 
 const MAX_PAGE: u32 = 500;
 
@@ -226,10 +227,12 @@ fn secrets(st: &AppState) -> ApiResult<&tide_webhooks::SecretBox> {
     })
 }
 
-async fn load(st: &AppState, id: i64) -> ApiResult<Subscription> {
+/// A subscription of the caller's tenant.
+async fn load(st: &AppState, c: &Caller, id: i64) -> ApiResult<Subscription> {
     st.store
         .subscription(id)
         .await?
+        .filter(|s| s.tenant_id == c.id())
         .ok_or_else(|| ApiError::NotFound(format!("webhook {id} not found")))
 }
 
@@ -240,12 +243,14 @@ async fn load(st: &AppState, id: i64) -> ApiResult<Subscription> {
     responses(
         (status = 201, body = WebhookWithSecret),
         (status = 400, body = ErrorBody),
+        (status = 403, description = "Plan webhook limit reached", body = ErrorBody),
         (status = 503, body = ErrorBody, description = "No server key configured"),
     ),
     security(("bearer" = []))
 )]
 pub async fn create(
     State(st): State<AppState>,
+    c: Caller,
     ApiJson(req): ApiJson<CreateWebhook>,
 ) -> ApiResult<(StatusCode, Json<WebhookWithSecret>)> {
     let network = parse_network(&req.network)?;
@@ -253,11 +258,18 @@ pub async fn create(
     check_url(&st, &req.url)?;
     check_filters(&req.topic_filters, &req.field_filters)?;
     let boxer = secrets(&st)?;
-    if st.store.contract(network, &contract).await?.is_none() {
+    if st
+        .store
+        .tenant_contract(c.id(), network, &contract)
+        .await?
+        .is_none()
+    {
         return Err(ApiError::BadRequest(format!(
             "{contract} is not registered on {network}; register it first"
         )));
     }
+    let (_, have) = st.store.tenant_counts(c.id()).await?;
+    Caller::check_count("webhooks", have, c.tenant.plan.max_webhooks)?;
     let secret = tide_webhooks::secret::generate();
     let encrypted = boxer
         .encrypt(&secret)
@@ -265,6 +277,7 @@ pub async fn create(
     let sub = st
         .store
         .create_subscription(&NewSubscription {
+            tenant_id: c.id(),
             network,
             contract,
             url: req.url,
@@ -291,10 +304,11 @@ pub async fn create(
 )]
 pub async fn list(
     State(st): State<AppState>,
+    c: Caller,
     ApiQuery(p): ApiQuery<ListParams>,
 ) -> ApiResult<Json<Vec<WebhookDto>>> {
     let network = p.network.as_deref().map(parse_network).transpose()?;
-    let subs = st.store.subscriptions(network).await?;
+    let subs = st.store.subscriptions(Some(c.id()), network).await?;
     Ok(Json(subs.iter().map(WebhookDto::from).collect()))
 }
 
@@ -305,8 +319,12 @@ pub async fn list(
     responses((status = 200, body = WebhookDto), (status = 404, body = ErrorBody)),
     security(("bearer" = []))
 )]
-pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<Json<WebhookDto>> {
-    Ok(Json(WebhookDto::from(&load(&st, id).await?)))
+pub async fn get(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<WebhookDto>> {
+    Ok(Json(WebhookDto::from(&load(&st, &c, id).await?)))
 }
 
 /// Change a subscription's URL or filters, enable or disable it, or rotate its secret.
@@ -324,9 +342,11 @@ pub async fn get(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<J
 )]
 pub async fn update(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
     ApiJson(req): ApiJson<UpdateWebhook>,
 ) -> ApiResult<Json<WebhookWithSecret>> {
+    load(&st, &c, id).await?;
     if let Some(url) = &req.url {
         check_url(&st, url)?;
     }
@@ -369,7 +389,12 @@ pub async fn update(
     responses((status = 204, description = "Deleted"), (status = 404, body = ErrorBody)),
     security(("bearer" = []))
 )]
-pub async fn remove(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+pub async fn remove(
+    State(st): State<AppState>,
+    c: Caller,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
+    load(&st, &c, id).await?;
     if st.store.delete_subscription(id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -386,11 +411,12 @@ pub async fn remove(State(st): State<AppState>, Path(id): Path<i64>) -> ApiResul
 )]
 pub async fn deliveries(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
     ApiQuery(p): ApiQuery<LogParams>,
 ) -> ApiResult<Json<Vec<DeliveryDto>>> {
     let limit = page_limit(p.limit)?;
-    load(&st, id).await?;
+    load(&st, &c, id).await?;
     let log = st.store.delivery_log(id, p.before, limit).await?;
     Ok(Json(log.into_iter().map(DeliveryDto::from).collect()))
 }
@@ -404,6 +430,7 @@ pub async fn deliveries(
 )]
 pub async fn dead_letters(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
     ApiQuery(p): ApiQuery<DeadParams>,
 ) -> ApiResult<Json<DeadLetterPage>> {
@@ -416,7 +443,7 @@ pub async fn dead_letters(
                 .map_err(|e| ApiError::BadRequest(e.to_string()))
         })
         .transpose()?;
-    load(&st, id).await?;
+    load(&st, &c, id).await?;
     let mut items = st.store.dead_letters(id, after, limit + 1).await?;
     let more = items.len() > limit as usize;
     items.truncate(limit as usize);
@@ -440,9 +467,10 @@ pub async fn dead_letters(
 )]
 pub async fn replay_dead(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Queued>> {
-    load(&st, id).await?;
+    load(&st, &c, id).await?;
     let queued = st.store.replay_dead_letters(id).await?;
     Ok(Json(Queued { queued }))
 }
@@ -462,6 +490,7 @@ pub async fn replay_dead(
 )]
 pub async fn replay(
     State(st): State<AppState>,
+    c: Caller,
     Path(id): Path<i64>,
     ApiJson(r): ApiJson<ReplayRange>,
 ) -> ApiResult<Json<Queued>> {
@@ -470,7 +499,8 @@ pub async fn replay(
             "from_ledger is after to_ledger".into(),
         ));
     }
-    let sub = load(&st, id).await?;
+    let sub = load(&st, &c, id).await?;
+    c.check_event_quota(&st.store).await?;
     if sub.status == SubscriptionStatus::Disabled {
         return Err(ApiError::BadRequest(
             "webhook is disabled; enable it before replaying".into(),

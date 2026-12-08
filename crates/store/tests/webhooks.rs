@@ -63,6 +63,7 @@ async fn subscribe(
     fields: serde_json::Value,
 ) -> i64 {
     s.create_subscription(&NewSubscription {
+        tenant_id: tide_store::DEFAULT_TENANT,
         network: Network::Testnet,
         contract: c.clone(),
         url: "http://example.com/hook".into(),

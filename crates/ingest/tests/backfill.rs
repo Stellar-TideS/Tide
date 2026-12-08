@@ -279,6 +279,7 @@ async fn backfill_decodes_history_across_an_unseen_upgrade() {
     let sub = db
         .store
         .create_subscription(&NewSubscription {
+            tenant_id: tide_store::DEFAULT_TENANT,
             network: NET,
             contract: f.contract.clone(),
             url: "http://example.invalid/hook".into(),
@@ -314,6 +315,7 @@ async fn backfill_decodes_history_across_an_unseen_upgrade() {
     let job = db
         .store
         .create_backfill(&NewBackfill {
+            tenant_id: tide_store::DEFAULT_TENANT,
             network: NET,
             contract: f.contract.clone(),
             from_ledger: 100,
@@ -348,6 +350,13 @@ async fn backfill_decodes_history_across_an_unseen_upgrade() {
     assert_eq!(j.ledgers_done, 25);
     let backfilled = f.v1_events.len() + 1 + 2 * f.v2_events.len();
     assert_eq!(j.events_stored, backfilled as u64);
+    // Metered to the job's tenant as backfilled usage.
+    let month = tide_store::period_of(chrono::Utc::now());
+    let usage = db.store.usage(j.tenant_id, month, month).await.unwrap();
+    assert!(
+        usage.contains(&(month, "events_backfilled".into(), backfilled as u64)),
+        "{usage:?}"
+    );
 
     let mut events = db.store.recent_events(NET, None, 100).await.unwrap();
     events.reverse();
@@ -407,6 +416,7 @@ async fn backfill_decodes_history_across_an_unseen_upgrade() {
     let again = db
         .store
         .create_backfill(&NewBackfill {
+            tenant_id: tide_store::DEFAULT_TENANT,
             network: NET,
             contract: f.contract.clone(),
             from_ledger: 100,
@@ -457,6 +467,7 @@ async fn backfill_uses_rpc_inside_retention_and_fails_outside_it() {
     let ok = db
         .store
         .create_backfill(&NewBackfill {
+            tenant_id: tide_store::DEFAULT_TENANT,
             network: NET,
             contract: sac.clone(),
             from_ledger: 103,
@@ -485,6 +496,7 @@ async fn backfill_uses_rpc_inside_retention_and_fails_outside_it() {
     let bad = db
         .store
         .create_backfill(&NewBackfill {
+            tenant_id: tide_store::DEFAULT_TENANT,
             network: NET,
             contract: sac,
             from_ledger: 100,

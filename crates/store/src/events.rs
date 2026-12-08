@@ -18,6 +18,8 @@ pub enum Order {
 pub struct EventQuery {
     pub network: Network,
     pub contract: Option<ContractAddress>,
+    /// Only these contracts (a tenant's); empty matches nothing.
+    pub contracts: Option<Vec<ContractAddress>>,
     /// First topic text (`events.name`).
     pub name: Option<String>,
     /// Exact match on a topic position, compared in generic JSON form.
@@ -38,6 +40,7 @@ impl EventQuery {
         Self {
             network,
             contract: None,
+            contracts: None,
             name: None,
             topics: Default::default(),
             from_ledger: None,
@@ -92,6 +95,10 @@ where
     if let Some(c) = &q.contract {
         b.push(" AND contract_id = ")
             .push_bind(c.as_str().to_owned());
+    }
+    if let Some(cs) = &q.contracts {
+        let ids: Vec<String> = cs.iter().map(|c| c.as_str().to_owned()).collect();
+        b.push(" AND contract_id = ANY(").push_bind(ids).push(")");
     }
     if let Some(n) = &q.name {
         b.push(" AND name = ").push_bind(n.clone());

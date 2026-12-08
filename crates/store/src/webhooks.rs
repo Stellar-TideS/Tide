@@ -8,6 +8,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
 use tide_core::{ContractAddress, EventJson, EventPosition, FieldFilter, Network, TopicFilter};
 
+use crate::tenants::{Metric, TENANT_CAN_RECEIVE, add_usage};
 use crate::{
     EventQuery, INSERT_CHUNK, NewEvent, Order, Result, Store, StoreError, StoredEvent,
     parse_network, stored_event, to_u32,
@@ -38,6 +39,7 @@ impl SubscriptionStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subscription {
     pub id: i64,
+    pub tenant_id: i64,
     pub network: Network,
     pub contract: ContractAddress,
     pub url: String,
@@ -69,6 +71,7 @@ fn matches(
 }
 
 pub struct NewSubscription {
+    pub tenant_id: i64,
     pub network: Network,
     pub contract: ContractAddress,
     pub url: String,
@@ -164,7 +167,7 @@ pub struct QueueDepth {
 #[error("lease on subscription {0} was lost")]
 pub struct LeaseLost(pub i64);
 
-const SUB_COLUMNS: &str = "id, network, contract_id, url, topic_filters, field_filters, status, \
+const SUB_COLUMNS: &str = "id, tenant_id, network, contract_id, url, topic_filters, field_filters, status, \
      consecutive_failures, disabled_reason, disabled_at, created_at, updated_at";
 
 fn subscription(r: &PgRow) -> Result<Subscription> {
@@ -175,6 +178,7 @@ fn subscription(r: &PgRow) -> Result<Subscription> {
         |what: &str, e: &dyn std::fmt::Display| StoreError::Corrupt(format!("{what}: {e}"));
     Ok(Subscription {
         id: r.try_get("id")?,
+        tenant_id: r.try_get("tenant_id")?,
         network: parse_network(&network)?,
         contract: contract.parse().map_err(|e| corrupt("contract_id", &e))?,
         url: r.try_get("url")?,
@@ -234,10 +238,12 @@ pub(crate) async fn enqueue(
     let mut contracts: Vec<&str> = events.iter().map(|e| e.contract_id.as_str()).collect();
     contracts.sort_unstable();
     contracts.dedup();
-    let rows = sqlx::query(
-        "SELECT id, contract_id, topic_filters, field_filters FROM webhook_subscriptions
-         WHERE network = $1 AND status = 'active' AND contract_id = ANY($2)",
-    )
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT s.id, s.contract_id, s.topic_filters, s.field_filters FROM webhook_subscriptions s
+         JOIN tenants t ON t.id = s.tenant_id JOIN plans p ON p.id = t.plan_id
+         WHERE s.network = $1 AND s.status = 'active' AND s.contract_id = ANY($2)
+           AND {TENANT_CAN_RECEIVE}"
+    )))
     .bind(network.as_str())
     .bind(&contracts)
     .fetch_all(&mut **tx)
@@ -301,10 +307,12 @@ pub(crate) async fn enqueue_stored(
         limit: INSERT_CHUNK as u32,
         ..EventQuery::new(network)
     };
-    let subs = sqlx::query(
-        "SELECT id, topic_filters, field_filters FROM webhook_subscriptions
-         WHERE network = $1 AND contract_id = $2 AND status = 'active'",
-    )
+    let subs = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT s.id, s.topic_filters, s.field_filters FROM webhook_subscriptions s
+         JOIN tenants t ON t.id = s.tenant_id JOIN plans p ON p.id = t.plan_id
+         WHERE s.network = $1 AND s.contract_id = $2 AND s.status = 'active'
+           AND {TENANT_CAN_RECEIVE}"
+    )))
     .bind(network.as_str())
     .bind(contract.as_str())
     .fetch_all(&mut **tx)
@@ -387,8 +395,9 @@ impl Store {
     pub async fn create_subscription(&self, s: &NewSubscription) -> Result<Subscription> {
         let r = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO webhook_subscriptions
-                (network, contract_id, url, secret_ciphertext, secret_nonce, topic_filters, field_filters)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING {SUB_COLUMNS}"
+                (network, contract_id, url, secret_ciphertext, secret_nonce, topic_filters,
+                 field_filters, tenant_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {SUB_COLUMNS}"
         )))
         .bind(s.network.as_str())
         .bind(s.contract.as_str())
@@ -397,17 +406,25 @@ impl Store {
         .bind(&s.secret.nonce)
         .bind(json(&s.topic_filters)?)
         .bind(json(&s.field_filters)?)
+        .bind(s.tenant_id)
         .fetch_one(self.pool())
         .await?;
         subscription(&r)
     }
 
-    pub async fn subscriptions(&self, network: Option<Network>) -> Result<Vec<Subscription>> {
+    /// A tenant's subscriptions (every tenant's when `None`).
+    pub async fn subscriptions(
+        &self,
+        tenant_id: Option<i64>,
+        network: Option<Network>,
+    ) -> Result<Vec<Subscription>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {SUB_COLUMNS} FROM webhook_subscriptions
-             WHERE $1::text IS NULL OR network = $1 ORDER BY id"
+             WHERE ($1::text IS NULL OR network = $1) AND ($2::bigint IS NULL OR tenant_id = $2)
+             ORDER BY id"
         )))
         .bind(network.map(Network::as_str))
+        .bind(tenant_id)
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(subscription).collect()
@@ -480,6 +497,7 @@ impl Store {
              WHERE id IN (
                 SELECT s.id FROM webhook_subscriptions s
                 WHERE s.status = 'active'
+                  AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = s.tenant_id AND t.status = 'active')
                   AND (s.lease_until IS NULL OR s.lease_until < now())
                   AND (s.retry_at IS NULL OR s.retry_at <= now())
                   AND EXISTS (SELECT 1 FROM webhook_outbox o
@@ -622,19 +640,22 @@ impl Store {
                 lease_owner = CASE WHEN $5::text IS NULL THEN lease_owner ELSE NULL END,
                 lease_until = CASE WHEN $5::text IS NULL THEN lease_until ELSE NULL END,
                 updated_at = now()
-             WHERE id = $1 AND lease_owner = $2",
+             WHERE id = $1 AND lease_owner = $2 RETURNING tenant_id",
         )
         .bind(id)
         .bind(owner)
         .bind(delivered)
         .bind(retry_at)
         .bind(a.disable)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if held != 1 {
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(tenant) = held else {
             tx.rollback().await?;
             return Ok(Err(LeaseLost(id)));
+        };
+        if delivered {
+            let tenant: i64 = tenant.try_get("tenant_id")?;
+            add_usage(&mut tx, tenant, Metric::WebhookDeliveries, 1).await?;
         }
         let (l, t, e) = pos_binds(a.position);
         let status = match a.outcome {

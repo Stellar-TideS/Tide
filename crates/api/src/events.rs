@@ -25,6 +25,7 @@ use crate::contracts::{parse_contract, parse_network};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::extract::ApiQuery;
 use crate::models::{EventDto, EventPage};
+use crate::tenancy::Caller;
 
 pub const DEFAULT_LIMIT: u32 = 100;
 pub const MAX_LIMIT: u32 = 1000;
@@ -100,9 +101,31 @@ fn parse_position(s: &str) -> ApiResult<EventPosition> {
         .map_err(|e: tide_core::InvalidEventPosition| ApiError::BadRequest(e.to_string()))
 }
 
-fn base_query(f: &EventFilter) -> ApiResult<EventQuery> {
+/// The query for a caller: quota checked, limited to the tenant's contracts in
+/// multi-tenant mode, and to its retention window.
+async fn base_query(st: &AppState, c: &Caller, f: &EventFilter) -> ApiResult<EventQuery> {
+    c.check_event_quota(&st.store).await?;
     let mut q = EventQuery::new(parse_network(&f.network)?);
     q.contract = f.contract.as_deref().map(parse_contract).transpose()?;
+    if c.scoped {
+        let mine: Vec<_> = st
+            .store
+            .tenant_contracts(c.id(), Some(q.network))
+            .await?
+            .into_iter()
+            .map(|(_, w)| w.contract)
+            .collect();
+        if let Some(want) = &q.contract
+            && !mine.contains(want)
+        {
+            return Err(ApiError::NotFound(format!(
+                "{want} is not registered on {}",
+                q.network
+            )));
+        }
+        q.contracts = Some(mine);
+    }
+    q.from_time = c.visible_from();
     q.name = f.name.clone();
     let topics = [&f.topic0, &f.topic1, &f.topic2, &f.topic3];
     let mut out: [Option<Value>; MAX_TOPICS] = Default::default();
@@ -118,15 +141,20 @@ fn base_query(f: &EventFilter) -> ApiResult<EventQuery> {
 #[utoipa::path(
     get, path = "/v1/events", tag = "events",
     params(EventFilter, PageParams),
-    responses((status = 200, body = EventPage), (status = 400, body = ErrorBody)),
+    responses(
+        (status = 200, body = EventPage),
+        (status = 400, body = ErrorBody),
+        (status = 429, description = "Rate limited or monthly event quota reached", body = ErrorBody),
+    ),
     security(("bearer" = []))
 )]
 pub async fn list(
     State(st): State<AppState>,
+    c: Caller,
     ApiQuery(filter): ApiQuery<EventFilter>,
     ApiQuery(page): ApiQuery<PageParams>,
 ) -> ApiResult<Json<EventPage>> {
-    let mut q = base_query(&filter)?;
+    let mut q = base_query(&st, &c, &filter).await?;
     let limit = page.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(ApiError::BadRequest(format!(
@@ -147,7 +175,7 @@ pub async fn list(
     }
     q.from_ledger = page.from_ledger;
     q.to_ledger = page.to_ledger;
-    q.from_time = page.from_time;
+    q.from_time = q.from_time.max(page.from_time);
     q.to_time = page.to_time;
     q.after = page.cursor.as_deref().map(parse_position).transpose()?;
     q.order = match page.order.unwrap_or_default() {
@@ -186,11 +214,12 @@ pub async fn list(
 )]
 pub async fn stream(
     State(st): State<AppState>,
+    c: Caller,
     headers: HeaderMap,
     ApiQuery(filter): ApiQuery<EventFilter>,
     ApiQuery(params): ApiQuery<StreamParams>,
 ) -> ApiResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let mut query = base_query(&filter)?;
+    let mut query = base_query(&st, &c, &filter).await?;
     // Subscribe before choosing the start so nothing committed in between is missed.
     let rx = st.notify.subscribe();
     let resume = headers

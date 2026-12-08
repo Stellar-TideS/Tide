@@ -57,8 +57,16 @@ async fn contracts_crud() {
     assert_eq!(w[0].executable, None);
     assert!(s.add_contract(Network::Local, &c).await.unwrap());
     assert_eq!(s.list_contracts().await.unwrap().len(), 3);
-    assert!(s.remove_contract(Network::Testnet, &c).await.unwrap());
-    assert!(!s.remove_contract(Network::Testnet, &c).await.unwrap());
+    assert!(
+        s.remove_contract(tide_store::DEFAULT_TENANT, Network::Testnet, &c)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.remove_contract(tide_store::DEFAULT_TENANT, Network::Testnet, &c)
+            .await
+            .unwrap()
+    );
     assert!(
         s.watched_contracts(Network::Testnet)
             .await

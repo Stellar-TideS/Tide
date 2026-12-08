@@ -6,6 +6,7 @@ mod error;
 mod events;
 mod extract;
 pub mod models;
+pub mod tenancy;
 pub mod webhooks;
 
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{MatchedPath, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -43,8 +44,11 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     /// Stream re-query interval when no notification arrives.
     pub stream_poll: Duration,
-    /// SHA-256 of accepted bearer tokens; empty disables auth.
+    /// SHA-256 of accepted bearer tokens (single-tenant mode); empty disables auth.
     token_hashes: Arc<Vec<[u8; 32]>>,
+    /// Tenant API keys, quotas, rate limits and metering instead of static tokens.
+    pub multi_tenant: bool,
+    pub tenancy: Arc<tenancy::Tenancy>,
     /// Encrypts webhook secrets; webhooks are unavailable without it.
     pub secrets: Option<tide_webhooks::SecretBox>,
     /// Refuse webhook URLs on private addresses.
@@ -57,6 +61,7 @@ pub struct ApiConfig {
     pub stream_poll: Duration,
     pub secrets: Option<tide_webhooks::SecretBox>,
     pub block_private: bool,
+    pub multi_tenant: bool,
 }
 
 impl Default for ApiConfig {
@@ -66,6 +71,7 @@ impl Default for ApiConfig {
             stream_poll: Duration::from_secs(5),
             secrets: None,
             block_private: false,
+            multi_tenant: false,
         }
     }
 }
@@ -81,11 +87,13 @@ impl AppState {
             token_hashes: Arc::new(cfg.tokens.iter().map(|t| sha256(t.as_bytes())).collect()),
             secrets: cfg.secrets.clone(),
             block_private: cfg.block_private,
+            multi_tenant: cfg.multi_tenant,
+            tenancy: Arc::default(),
         }
     }
 }
 
-fn sha256(b: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
@@ -102,6 +110,7 @@ fn sha256(b: &[u8]) -> [u8; 32] {
         (name = "events", description = "Event queries and live streams"),
         (name = "webhooks", description = "Webhook subscriptions, delivery log and replay"),
         (name = "backfills", description = "Backfill jobs: past events from the data lake"),
+        (name = "account", description = "The caller's tenant: plan, usage and API keys"),
         (name = "system", description = "Health"),
     )
 )]
@@ -137,6 +146,10 @@ fn api_routes() -> (axum::Router<AppState>, utoipa::openapi::OpenApi) {
         .routes(routes!(backfills::create, backfills::list))
         .routes(routes!(backfills::get, backfills::cancel))
         .routes(routes!(backfills::retry))
+        .routes(routes!(tenancy::account))
+        .routes(routes!(tenancy::usage))
+        .routes(routes!(tenancy::list_keys, tenancy::create_key))
+        .routes(routes!(tenancy::revoke_key))
         .split_for_parts()
 }
 
@@ -148,7 +161,7 @@ pub fn openapi() -> utoipa::openapi::OpenApi {
 /// The full application router.
 pub fn router(state: AppState) -> axum::Router {
     let (api, doc) = api_routes();
-    let api = api.layer(middleware::from_fn_with_state(state.clone(), auth));
+    let api = api.layer(middleware::from_fn_with_state(state.clone(), tenancy::auth));
     let doc = Arc::new(doc);
     axum::Router::new()
         .merge(api)
@@ -162,29 +175,6 @@ pub fn router(state: AppState) -> axum::Router {
         )
         .layer(middleware::from_fn(track))
         .with_state(state)
-}
-
-async fn auth(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    req: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    if st.token_hashes.is_empty() {
-        return Ok(next.run(req).await);
-    }
-    let token = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(ApiError::Unauthorized)?;
-    // Comparing digests keeps timing independent of how much of the token matches.
-    let h = sha256(token.trim().as_bytes());
-    if st.token_hashes.contains(&h) {
-        Ok(next.run(req).await)
-    } else {
-        Err(ApiError::Unauthorized)
-    }
 }
 
 /// Request metrics, labelled by route template.
@@ -300,10 +290,22 @@ async fn listen_once(state: &AppState) -> Result<(), sqlx::Error> {
 pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> std::io::Result<()> {
     let shutdown = state.shutdown.clone();
     let listener_task = tokio::spawn(listen(state.clone()));
+    let meter = state.clone();
+    let meter_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = meter.shutdown.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            meter.tenancy.flush(&meter.store).await;
+        }
+        meter.tenancy.flush(&meter.store).await;
+    });
     let app = router(state);
     let r = axum::serve(listener, app)
         .with_graceful_shutdown(async move { shutdown.cancelled().await })
         .await;
     listener_task.abort();
+    let _ = meter_task.await;
     r
 }

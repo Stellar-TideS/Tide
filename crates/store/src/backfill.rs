@@ -8,6 +8,7 @@ use sqlx::postgres::PgRow;
 use tide_core::{ContractAddress, EventPosition, Executable, Network};
 
 use crate::contracts::{ExecutableChange, executable};
+use crate::tenants::TENANT_CAN_RECEIVE;
 use crate::webhooks::LeaseLost;
 use crate::{
     INSERT_CHUNK, NewEvent, Result, Store, StoreError, insert_events, parse_contract,
@@ -49,6 +50,7 @@ impl JobStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackfillJob {
     pub id: i64,
+    pub tenant_id: i64,
     pub network: Network,
     pub contract: ContractAddress,
     pub from_ledger: u32,
@@ -73,6 +75,7 @@ pub struct BackfillJob {
 
 #[derive(Debug, Clone)]
 pub struct NewBackfill {
+    pub tenant_id: i64,
     pub network: Network,
     pub contract: ContractAddress,
     pub from_ledger: u32,
@@ -108,7 +111,7 @@ pub struct JobCounts {
     pub failed: i64,
 }
 
-const JOB_COLUMNS: &str = "id, network, contract_id, from_ledger, to_ledger, deliver_webhooks, \
+const JOB_COLUMNS: &str = "id, tenant_id, network, contract_id, from_ledger, to_ledger, deliver_webhooks, \
      status, next_ledger, exec_state, ledgers_done, events_stored, failures, error, retry_at, \
      created_at, updated_at, started_at, finished_at";
 
@@ -124,6 +127,7 @@ fn job(r: &PgRow) -> Result<BackfillJob> {
     };
     Ok(BackfillJob {
         id: r.try_get("id")?,
+        tenant_id: r.try_get("tenant_id")?,
         network: parse_network(&r.try_get::<String, _>("network")?)?,
         contract: parse_contract(&r.try_get::<String, _>("contract_id")?)?,
         from_ledger: to_u32(r.try_get("from_ledger")?, "from_ledger")?,
@@ -147,14 +151,16 @@ fn job(r: &PgRow) -> Result<BackfillJob> {
 impl Store {
     pub async fn create_backfill(&self, j: &NewBackfill) -> Result<BackfillJob> {
         let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO backfill_jobs (network, contract_id, from_ledger, to_ledger, deliver_webhooks)
-             VALUES ($1, $2, $3, $4, $5) RETURNING {JOB_COLUMNS}"
+            "INSERT INTO backfill_jobs
+                (network, contract_id, from_ledger, to_ledger, deliver_webhooks, tenant_id)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING {JOB_COLUMNS}"
         )))
         .bind(j.network.as_str())
         .bind(j.contract.as_str())
         .bind(i64::from(j.from_ledger))
         .bind(j.to_ledger.map(i64::from))
         .bind(j.deliver_webhooks)
+        .bind(j.tenant_id)
         .fetch_one(self.pool())
         .await?;
         job(&r)
@@ -170,9 +176,10 @@ impl Store {
         r.as_ref().map(job).transpose()
     }
 
-    /// Jobs, newest first, before job id `before` if given.
+    /// A tenant's jobs (every tenant's when `None`), newest first, before job id `before`.
     pub async fn backfills(
         &self,
+        tenant_id: Option<i64>,
         network: Option<Network>,
         before: Option<i64>,
         limit: u32,
@@ -180,11 +187,13 @@ impl Store {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {JOB_COLUMNS} FROM backfill_jobs
              WHERE ($1::text IS NULL OR network = $1) AND ($2::bigint IS NULL OR id < $2)
+               AND ($4::bigint IS NULL OR tenant_id = $4)
              ORDER BY id DESC LIMIT $3"
         )))
         .bind(network.map(Network::as_str))
         .bind(before)
         .bind(i64::from(limit))
+        .bind(tenant_id)
         .fetch_all(self.pool())
         .await?;
         rows.iter().map(job).collect()
@@ -230,11 +239,13 @@ impl Store {
                 lease_until = now() + make_interval(secs => $2),
                 status = 'running', started_at = COALESCE(started_at, now()), updated_at = now()
              WHERE id = (
-                SELECT id FROM backfill_jobs
-                WHERE status IN ('pending', 'running') AND network = ANY($3)
-                  AND (lease_until IS NULL OR lease_until < now())
-                  AND (retry_at IS NULL OR retry_at <= now())
-                ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
+                SELECT j.id FROM backfill_jobs j
+                JOIN tenants t ON t.id = j.tenant_id JOIN plans p ON p.id = t.plan_id
+                WHERE j.status IN ('pending', 'running') AND j.network = ANY($3)
+                  AND (j.lease_until IS NULL OR j.lease_until < now())
+                  AND (j.retry_at IS NULL OR j.retry_at <= now())
+                  AND {TENANT_CAN_RECEIVE}
+                ORDER BY j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED)
              RETURNING {JOB_COLUMNS}"
         )))
         .bind(owner)
@@ -295,7 +306,7 @@ impl Store {
     ) -> Result<std::result::Result<(), LeaseLost>> {
         let mut tx = self.pool().begin().await?;
         let r = sqlx::query(
-            "SELECT network FROM backfill_jobs
+            "SELECT network, tenant_id FROM backfill_jobs
              WHERE id = $1 AND lease_owner = $2 AND status = 'running' FOR UPDATE",
         )
         .bind(id)
@@ -315,6 +326,13 @@ impl Store {
         for c in page.changes {
             crate::contracts::record_history(&mut tx, network, c, "backfill").await?;
         }
+        crate::tenants::add_usage(
+            &mut tx,
+            r.try_get("tenant_id")?,
+            crate::tenants::Metric::EventsBackfilled,
+            page.events.len() as u64,
+        )
+        .await?;
         sqlx::query(
             "UPDATE backfill_jobs SET next_ledger = $2 - 1, exec_state = $3,
                 ledgers_done = ledgers_done + $4, events_stored = events_stored + $5,
