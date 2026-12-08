@@ -4,7 +4,7 @@
 //! transaction. On any error the cursor stays put and the page is retried, so a
 //! restart or an outage never skips a ledger.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,11 +12,13 @@ use chrono::Utc;
 use metrics::{counter, gauge};
 use rand::Rng;
 use tide_core::Network;
-use tide_store::{Cursor, NewEvent, Store, StoreError};
+use tide_store::{Cursor, ExecutableChange, Store, StoreError, WatchedContract};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::ledger::{LedgerError, process_page};
+use crate::pipeline::{ExecState, decode_page, needed_hashes, unresolved_refs};
+use crate::resolver::Resolver;
 use crate::rpc::{RpcClient, RpcError};
 
 #[derive(Debug, Clone)]
@@ -103,6 +105,7 @@ pub struct Ingester {
     cfg: IngesterConfig,
     rpc: Arc<RpcClient>,
     store: Arc<Store>,
+    resolver: Resolver,
     cursor: Option<Cursor>,
     cursor_loaded: bool,
     network_verified: bool,
@@ -113,6 +116,7 @@ impl Ingester {
     pub fn new(cfg: IngesterConfig, rpc: Arc<RpcClient>, store: Arc<Store>) -> Self {
         Self {
             cfg,
+            resolver: Resolver::new(rpc.clone(), store.clone()),
             rpc,
             store,
             cursor: None,
@@ -212,16 +216,12 @@ impl Ingester {
             return Ok(Step::CaughtUp);
         }
 
-        let watched: HashSet<[u8; 32]> = self
-            .store
-            .watched_contracts(net)
-            .await?
-            .iter()
-            .map(|c| *c.bytes())
-            .collect();
+        let watched = self.resolve_new_contracts().await?;
+        let mut state = ExecState::from_watched(&watched);
+        let watch = state.watch_set(&watched);
         let prev = self.cursor.clone();
         let ledgers = tokio::task::spawn_blocking(move || {
-            process_page(prev.as_ref(), start, &page.ledgers, &watched)
+            process_page(prev.as_ref(), start, &page.ledgers, &watch)
         })
         .await
         .map_err(|e| IngestError::Task(e.to_string()))??;
@@ -230,11 +230,31 @@ impl Ingester {
             return Ok(Step::CaughtUp);
         };
         let count = ledgers.len();
-        let events: Vec<NewEvent> = ledgers.into_iter().flat_map(|l| l.events).collect();
+
+        // Contracts switching to a CAP-85 reference we have not seen: read its current value.
+        for (owner, tag) in unresolved_refs(&ledgers, &state) {
+            let hash = self.resolver.tag_hash_str(&owner, &tag).await?;
+            state.tags.insert((owner, tag), hash);
+        }
+        let mut uploads = HashMap::new();
+        for l in &ledgers {
+            uploads.extend(l.uploads.iter().map(|(k, v)| (*k, v.clone())));
+        }
+        let mut specs = HashMap::new();
+        for hash in needed_hashes(&ledgers, &state) {
+            if let Some(spec) = self.resolver.spec(&hash, &uploads).await? {
+                specs.insert(hash, spec);
+            }
+        }
+        let (events, changes) = decode_page(&ledgers, &mut state, &specs)?;
+        for c in &changes {
+            info!(network = %net, contract = %c.contract, ledger = c.ledger, kind = c.executable.kind(),
+                  wasm = ?c.executable.wasm_hash().map(hex::encode), "contract executable changed");
+        }
 
         if let Err(e) = self
             .store
-            .commit_page(net, self.cursor.as_ref(), &next, &events)
+            .commit_page(net, self.cursor.as_ref(), &next, &events, &changes)
             .await
         {
             if matches!(e, StoreError::CursorConflict { .. }) {
@@ -250,6 +270,33 @@ impl Ingester {
         gauge!("tide_ingest_stalled", "network" => label).set(0.0);
         self.cursor = Some(next);
         Ok(Step::Progress(count))
+    }
+
+    /// Loads watched contracts and resolves the executable of any registered since last step.
+    async fn resolve_new_contracts(&self) -> Result<Vec<WatchedContract>, IngestError> {
+        let net = self.cfg.network;
+        let mut watched = self.store.watched_contracts(net).await?;
+        for w in watched.iter_mut().filter(|w| w.executable.is_none()) {
+            let (exec, modified) = self.resolver.executable(&w.contract).await?;
+            let ledger = modified
+                .or(self.cursor.as_ref().map(|c| c.ledger))
+                .unwrap_or_default();
+            info!(network = %net, contract = %w.contract, kind = exec.kind(),
+                  wasm = ?exec.wasm_hash().map(hex::encode), "resolved contract executable");
+            self.store
+                .set_executable_from_rpc(
+                    net,
+                    &ExecutableChange {
+                        contract: w.contract.clone(),
+                        executable: exec.clone(),
+                        ledger,
+                    },
+                )
+                .await?;
+            w.executable = Some(exec);
+            w.executable_ledger = Some(ledger);
+        }
+        Ok(watched)
     }
 
     /// Confirms once per process that the RPC serves the configured network.

@@ -2,10 +2,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use stellar_xdr::{Int128Parts, ScVal};
 use tide_core::{ContractAddress, Network};
 use tide_ingest::fixtures::{ChainBuilder, FixtureTx, contract_event, ledger_info};
@@ -14,97 +14,13 @@ use tide_ingest::rpc::{LedgerInfo, RpcClient};
 use tide_ingest::{IngestError, Ingester, IngesterConfig, Step};
 use tide_store::testing::TestDb;
 use tokio_util::sync::CancellationToken;
-use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::MockServer;
+
+mod common;
+use common::{FakeRpc, fake_server};
 
 const WATCHED: [u8; 32] = [7; 32];
 const OTHER: [u8; 32] = [8; 32];
-
-struct FakeState {
-    passphrase: String,
-    oldest: u32,
-    ledgers: Vec<LedgerInfo>,
-    /// `startLedger` of every getLedgers call.
-    requests: Vec<u32>,
-}
-
-#[derive(Clone)]
-struct FakeRpc(Arc<Mutex<FakeState>>);
-
-impl FakeRpc {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(FakeState {
-            passphrase: Network::Testnet.passphrase().into(),
-            oldest: 1,
-            ledgers: Vec::new(),
-            requests: Vec::new(),
-        })))
-    }
-
-    fn push(&self, info: LedgerInfo) {
-        self.0.lock().unwrap().ledgers.push(info);
-    }
-
-    fn take_requests(&self) -> Vec<u32> {
-        std::mem::take(&mut self.0.lock().unwrap().requests)
-    }
-}
-
-impl Respond for FakeRpc {
-    fn respond(&self, req: &Request) -> ResponseTemplate {
-        let body: Value = serde_json::from_slice(&req.body).unwrap();
-        let id = body["id"].clone();
-        let mut st = self.0.lock().unwrap();
-        let latest = st.ledgers.last().map(|l| l.sequence).unwrap_or(0);
-        let reply = match body["method"].as_str().unwrap() {
-            "getNetwork" => Ok(json!({ "passphrase": st.passphrase, "protocolVersion": 23 })),
-            "getHealth" => Ok(json!({
-                "status": "healthy", "latestLedger": latest, "oldestLedger": st.oldest,
-                "latestLedgerCloseTime": "0", "oldestLedgerCloseTime": "0",
-                "ledgerRetentionWindow": 120960
-            })),
-            "getLedgers" => {
-                let start = body["params"]["startLedger"].as_u64().unwrap() as u32;
-                let limit = body["params"]["pagination"]["limit"].as_u64().unwrap() as usize;
-                st.requests.push(start);
-                if start < st.oldest || start > latest {
-                    Err(format!(
-                        "start ledger ({start}) must be between the oldest ledger: {} and the latest ledger: {latest}",
-                        st.oldest
-                    ))
-                } else {
-                    let ledgers: Vec<&LedgerInfo> = st
-                        .ledgers
-                        .iter()
-                        .filter(|l| l.sequence >= start)
-                        .take(limit)
-                        .collect();
-                    Ok(json!({
-                        "ledgers": ledgers, "latestLedger": latest, "oldestLedger": st.oldest,
-                        "latestLedgerCloseTime": 0, "oldestLedgerCloseTime": 0, "cursor": "0"
-                    }))
-                }
-            }
-            other => Err(format!("unexpected method {other}")),
-        };
-        let envelope = match reply {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(message) => json!({
-                "jsonrpc": "2.0", "id": id, "error": { "code": -32600, "message": message }
-            }),
-        };
-        ResponseTemplate::new(200).set_body_json(envelope)
-    }
-}
-
-async fn fake_server(fake: &FakeRpc) -> MockServer {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(fake.clone())
-        .mount(&server)
-        .await;
-    server
-}
 
 fn amount(n: u64) -> ScVal {
     ScVal::I128(Int128Parts { hi: 0, lo: n })

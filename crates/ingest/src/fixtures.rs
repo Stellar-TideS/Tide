@@ -1,11 +1,14 @@
 //! Synthetic, correctly hashed ledger chains for tests (feature `fixtures`).
 
 use stellar_xdr::{
-    ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractId,
-    ExtensionPoint, Hash, LedgerCloseMeta, LedgerCloseMetaV2, LedgerHeaderHistoryEntry, Limits,
-    OperationMetaV2, ScSymbol, ScVal, TimePoint, TransactionEvent, TransactionEventStage,
-    TransactionMeta, TransactionMetaV4, TransactionResult, TransactionResultMetaV1,
-    TransactionResultPair, TransactionResultResult, VecM, WriteXdr,
+    ContractCodeEntry, ContractCodeEntryExt, ContractDataDurability, ContractDataEntry,
+    ContractEvent, ContractEventBody, ContractEventType, ContractEventV0, ContractExecutable,
+    ContractId, ExtensionPoint, Hash, LedgerCloseMeta, LedgerCloseMetaV2, LedgerEntry,
+    LedgerEntryChange, LedgerEntryData, LedgerEntryExt, LedgerHeaderHistoryEntry, LedgerKey,
+    LedgerKeyContractCode, LedgerKeyContractData, Limits, OperationMetaV2, ScAddress, ScBytes,
+    ScContractInstance, ScString, ScSymbol, ScVal, TimePoint, TransactionEvent,
+    TransactionEventStage, TransactionMeta, TransactionMetaV4, TransactionResult,
+    TransactionResultMetaV1, TransactionResultPair, TransactionResultResult, VecM, WriteXdr,
 };
 
 use crate::ledger::header_hash;
@@ -18,6 +21,8 @@ pub struct FixtureTx {
     pub failed: bool,
     /// Events per operation.
     pub op_events: Vec<Vec<ContractEvent>>,
+    /// Ledger entry changes per operation, applied after that operation's events.
+    pub op_changes: Vec<Vec<LedgerEntryChange>>,
     /// Transaction-level events with their stage.
     pub tx_events: Vec<(TransactionEventStage, ContractEvent)>,
 }
@@ -64,11 +69,23 @@ impl ChainBuilder {
 }
 
 fn tx_meta(tx: FixtureTx) -> TransactionResultMetaV1 {
-    let operations: Vec<OperationMetaV2> = tx
-        .op_events
-        .into_iter()
-        .map(|events| OperationMetaV2 {
-            events: events.try_into().unwrap_or_default(),
+    let n_ops = tx.op_events.len().max(tx.op_changes.len());
+    let mut op_events = tx.op_events.into_iter();
+    let mut op_changes = tx.op_changes.into_iter();
+    let operations: Vec<OperationMetaV2> = (0..n_ops)
+        .map(|_| OperationMetaV2 {
+            events: op_events
+                .next()
+                .unwrap_or_default()
+                .try_into()
+                .unwrap_or_default(),
+            changes: stellar_xdr::LedgerEntryChanges(
+                op_changes
+                    .next()
+                    .unwrap_or_default()
+                    .try_into()
+                    .unwrap_or_default(),
+            ),
             ..Default::default()
         })
         .collect();
@@ -125,4 +142,68 @@ pub fn ledger_info(lcm: &LedgerCloseMeta) -> LedgerInfo {
         sequence,
         metadata_xdr: lcm.to_xdr_base64(Limits::none()).unwrap_or_default(),
     }
+}
+
+fn entry(data: LedgerEntryData) -> LedgerEntry {
+    LedgerEntry {
+        last_modified_ledger_seq: 0,
+        data,
+        ext: LedgerEntryExt::V0,
+    }
+}
+
+/// A contract's instance entry data.
+pub fn instance_data(contract: [u8; 32], executable: ContractExecutable) -> LedgerEntryData {
+    LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: ScAddress::Contract(ContractId(Hash(contract))),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::ContractInstance(ScContractInstance {
+            executable,
+            storage: None,
+        }),
+    })
+}
+
+pub fn instance_key(contract: [u8; 32]) -> LedgerKey {
+    LedgerKey::ContractData(LedgerKeyContractData {
+        contract: ScAddress::Contract(ContractId(Hash(contract))),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+    })
+}
+
+/// Uploaded wasm entry data; the hash is supplied, as the network computes it.
+pub fn code_data(hash: [u8; 32], wasm: &[u8]) -> LedgerEntryData {
+    LedgerEntryData::ContractCode(ContractCodeEntry {
+        ext: ContractCodeEntryExt::V0,
+        hash: Hash(hash),
+        code: wasm.to_vec().try_into().unwrap_or_default(),
+    })
+}
+
+pub fn code_key(hash: [u8; 32]) -> LedgerKey {
+    LedgerKey::ContractCode(LedgerKeyContractCode { hash: Hash(hash) })
+}
+
+/// Writes a contract's instance with the given executable (deploy or upgrade).
+pub fn instance_write(contract: [u8; 32], executable: ContractExecutable) -> LedgerEntryChange {
+    LedgerEntryChange::Updated(entry(instance_data(contract, executable)))
+}
+
+/// Uploads wasm.
+pub fn code_upload(hash: [u8; 32], wasm: &[u8]) -> LedgerEntryChange {
+    LedgerEntryChange::Created(entry(code_data(hash, wasm)))
+}
+
+/// Writes a CAP-85 executable tag entry in `owner`'s storage.
+pub fn tag_write(owner: [u8; 32], tag: &str, hash: [u8; 32]) -> LedgerEntryChange {
+    LedgerEntryChange::Updated(entry(LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: ScAddress::Contract(ContractId(Hash(owner))),
+        key: ScVal::ExecutableTag(ScString(tag.try_into().unwrap_or_default())),
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::Bytes(ScBytes(hash.to_vec().try_into().unwrap_or_default())),
+    })))
 }

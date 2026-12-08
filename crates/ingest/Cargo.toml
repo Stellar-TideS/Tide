@@ -30,12 +30,6 @@ fixtures = []
 tide-ingest = { path = ".", features = ["fixtures"] }
 tide-store = { workspace = true, features = ["testing"] }
 wiremock.workspace = true
-tide-core.workspace = true
-stellar-xdr.workspace = true
-tokio-util.workspace = true
-hex.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

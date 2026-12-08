@@ -52,6 +52,37 @@ pub struct LedgerInfo {
     pub metadata_xdr: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerEntriesPage {
+    #[serde(default)]
+    pub entries: Vec<LedgerEntryResult>,
+    pub latest_ledger: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerEntryResult {
+    /// Base64 `LedgerKey`.
+    pub key: String,
+    /// Base64 `LedgerEntryData`.
+    pub xdr: String,
+    #[serde(deserialize_with = "u32_or_string")]
+    pub last_modified_ledger_seq: u32,
+}
+
+/// Some RPC versions encode ledger numbers as strings.
+fn u32_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| serde::de::Error::custom("ledger out of range")),
+        Value::String(s) => s.parse().map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("expected a ledger number")),
+    }
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     result: Option<T>,
@@ -100,6 +131,15 @@ impl RpcClient {
         self.call(
             "getLedgers",
             json!({ "startLedger": start, "pagination": { "limit": limit }, "xdrFormat": "base64" }),
+        )
+        .await
+    }
+
+    /// Current entries for base64 `LedgerKey`s; missing entries are simply absent.
+    pub async fn get_ledger_entries(&self, keys: &[String]) -> Result<LedgerEntriesPage, RpcError> {
+        self.call(
+            "getLedgerEntries",
+            json!({ "keys": keys, "xdrFormat": "base64" }),
         )
         .await
     }

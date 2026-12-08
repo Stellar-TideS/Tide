@@ -1,20 +1,26 @@
-//! Parses `LedgerCloseMeta` into events and checks that ledgers chain correctly.
+//! Parses `LedgerCloseMeta` and checks that ledgers chain correctly.
 //!
 //! RPC output is untrusted: every header hash is recomputed, and each ledger must
 //! name the previous ledger's hash. Event positions are assigned before filtering,
 //! so an event keeps the same id no matter which contracts are watched.
+//!
+//! Parsing yields, in execution order, the watched contracts' events and every write
+//! to their instance (upgrades) or to the CAP-85 tag entries they run. Decoding is a
+//! separate pass (see `pipeline`) so each event uses the executable in effect when it
+//! was emitted.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use stellar_xdr::{
-    ContractEvent, ContractEventType, LedgerCloseMeta, LedgerHeaderHistoryEntry, Limits, ReadXdr,
-    TransactionEventStage, TransactionMeta, TransactionResultPair, TransactionResultResult,
-    WriteXdr,
+    ContractDataDurability, ContractEvent, ContractEventType, ContractExecutable, LedgerCloseMeta,
+    LedgerEntryChange, LedgerEntryChanges, LedgerEntryData, LedgerHeaderHistoryEntry, Limits,
+    ReadXdr, ScAddress, ScVal, TransactionEventStage, TransactionMeta, TransactionResultPair,
+    TransactionResultResult, WriteXdr,
 };
-use tide_core::{ContractAddress, EventStage};
-use tide_store::{Cursor, NewEvent};
+use tide_core::EventStage;
+use tide_store::Cursor;
 
 use crate::rpc::LedgerInfo;
 
@@ -44,12 +50,63 @@ pub enum LedgerError {
     CloseTime { sequence: u32, close_time: u64 },
 }
 
-/// A verified ledger and the watched events it contains.
+/// What to extract from ledgers.
+#[derive(Debug, Clone, Default)]
+pub struct WatchSet {
+    pub contracts: HashSet<[u8; 32]>,
+    /// CAP-85 `(owner strkey, tag)` entries that watched contracts run.
+    pub external_refs: HashSet<(String, String)>,
+}
+
+/// A watched contract's event, not yet decoded.
+#[derive(Debug, Clone)]
+pub struct RawEvent {
+    pub tx_index: u32,
+    pub event_index: u32,
+    pub op_index: Option<u32>,
+    pub stage: EventStage,
+    pub tx_hash: [u8; 32],
+    pub tx_successful: bool,
+    pub contract: [u8; 32],
+    /// `contract` or `system`.
+    pub event_type: &'static str,
+    pub event: ContractEvent,
+}
+
+/// Something that happened in a ledger, in execution order.
+#[derive(Debug, Clone)]
+pub enum Item {
+    Event(Box<RawEvent>),
+    /// A watched contract's instance was written (deploy, upgrade or restore).
+    Instance {
+        contract: [u8; 32],
+        executable: ContractExecutable,
+    },
+    /// A CAP-85 executable tag entry was written; `hash` is `None` if the value is malformed.
+    TagValue {
+        owner: String,
+        tag: String,
+        hash: Option<[u8; 32]>,
+    },
+}
+
+/// A verified ledger and what it contains for the watch set.
 #[derive(Debug, Clone)]
 pub struct ParsedLedger {
     pub cursor: Cursor,
     pub prev_hash: [u8; 32],
-    pub events: Vec<NewEvent>,
+    pub items: Vec<Item>,
+    /// Wasm uploaded or restored in this ledger, by hash.
+    pub uploads: HashMap<[u8; 32], Vec<u8>>,
+}
+
+impl ParsedLedger {
+    pub fn events(&self) -> impl Iterator<Item = &RawEvent> {
+        self.items.iter().filter_map(|i| match i {
+            Item::Event(e) => Some(e.as_ref()),
+            _ => None,
+        })
+    }
 }
 
 /// Validates a page of RPC ledgers against the previous cursor and parses them.
@@ -59,7 +116,7 @@ pub fn process_page(
     prev: Option<&Cursor>,
     expected: u32,
     page: &[LedgerInfo],
-    watched: &HashSet<[u8; 32]>,
+    watch: &WatchSet,
 ) -> Result<Vec<ParsedLedger>, LedgerError> {
     let mut out: Vec<ParsedLedger> = Vec::with_capacity(page.len());
     let mut next = expected;
@@ -81,7 +138,7 @@ pub fn process_page(
             sequence: info.sequence,
             source,
         })?;
-        let parsed = parse_ledger(&lcm, watched)?;
+        let parsed = parse_ledger(&lcm, watch)?;
         if parsed.cursor.ledger != info.sequence {
             return Err(LedgerError::Reported {
                 reported: info.sequence,
@@ -112,11 +169,8 @@ pub fn process_page(
     Ok(out)
 }
 
-/// Verifies the header hash and extracts events from watched contracts.
-pub fn parse_ledger(
-    lcm: &LedgerCloseMeta,
-    watched: &HashSet<[u8; 32]>,
-) -> Result<ParsedLedger, LedgerError> {
+/// Verifies the header hash and extracts what the watch set needs.
+pub fn parse_ledger(lcm: &LedgerCloseMeta, watch: &WatchSet) -> Result<ParsedLedger, LedgerError> {
     let entry = header_entry(lcm);
     let sequence = entry.header.ledger_seq;
     let computed = header_hash(entry).map_err(|source| LedgerError::Xdr { sequence, source })?;
@@ -136,48 +190,22 @@ pub fn parse_ledger(
             close_time: raw_close,
         })?;
 
-    let mut events = Vec::new();
+    let mut out = Extract {
+        watch,
+        items: Vec::new(),
+        uploads: HashMap::new(),
+    };
     for (tx_index, (result, meta)) in transactions(lcm).into_iter().enumerate() {
-        let tx_successful = matches!(
-            result.result.result,
-            TransactionResultResult::TxSuccess(_)
-                | TransactionResultResult::TxFeeBumpInnerSuccess(_)
-        );
-        for (event_index, (stage, op_index, ev)) in tx_events(meta).into_iter().enumerate() {
-            let Some(contract) = ev.contract_id.as_ref().map(|c| c.0.0) else {
-                continue;
-            };
-            let event_type = match ev.type_ {
-                ContractEventType::Contract => "contract",
-                ContractEventType::System => "system",
-                ContractEventType::Diagnostic => continue,
-            };
-            if !watched.contains(&contract) {
-                continue;
-            }
-            let decoded = tide_decode::decode_generic(ev);
-            let event_xdr = ev
-                .to_xdr(Limits::depth(XDR_DEPTH_LIMIT))
-                .map_err(|source| LedgerError::Xdr { sequence, source })?;
-            events.push(NewEvent {
-                ledger: sequence,
-                tx_index: index_u32(tx_index),
-                event_index: index_u32(event_index),
-                op_index,
-                stage,
-                contract_id: ContractAddress::from_bytes(contract),
-                tx_hash: result.transaction_hash.0,
-                tx_successful,
-                close_time,
-                event_type,
-                name: decoded.name,
-                topics: decoded.topics,
-                data: decoded.data,
-                event_xdr,
-                wasm_hash: None,
-                decode_mode: decoded.mode.as_str(),
-            });
-        }
+        let tx = TxContext {
+            tx_index: index_u32(tx_index),
+            tx_hash: result.transaction_hash.0,
+            tx_successful: matches!(
+                result.result.result,
+                TransactionResultResult::TxSuccess(_)
+                    | TransactionResultResult::TxFeeBumpInnerSuccess(_)
+            ),
+        };
+        out.transaction(&tx, meta);
     }
 
     Ok(ParsedLedger {
@@ -187,7 +215,8 @@ pub fn parse_ledger(
             close_time,
         },
         prev_hash: entry.header.previous_ledger_hash.0,
-        events,
+        items: out.items,
+        uploads: out.uploads,
     })
 }
 
@@ -195,6 +224,154 @@ pub fn parse_ledger(
 pub fn header_hash(entry: &LedgerHeaderHistoryEntry) -> Result<[u8; 32], stellar_xdr::Error> {
     let bytes = entry.header.to_xdr(Limits::none())?;
     Ok(Sha256::digest(bytes).into())
+}
+
+struct TxContext {
+    tx_index: u32,
+    tx_hash: [u8; 32],
+    tx_successful: bool,
+}
+
+struct Extract<'a> {
+    watch: &'a WatchSet,
+    items: Vec<Item>,
+    uploads: HashMap<[u8; 32], Vec<u8>>,
+}
+
+impl Extract<'_> {
+    /// Walks one transaction in execution order. Event indexes count every event in the
+    /// transaction (before filtering) in the order: before-all-txs, operations, after-tx,
+    /// after-all-txs. An operation's events precede its state changes, so events from an
+    /// upgrading call decode with the code that emitted them.
+    fn transaction(&mut self, tx: &TxContext, meta: &TransactionMeta) {
+        let mut idx: u32 = 0;
+        match meta {
+            TransactionMeta::V3(m) => {
+                self.changes(&m.tx_changes_before);
+                for e in m.soroban_meta.iter().flat_map(|s| s.events.iter()) {
+                    self.event(tx, &mut idx, EventStage::Operation, Some(0), e);
+                }
+                for op in m.operations.iter() {
+                    self.changes(&op.changes);
+                }
+                self.changes(&m.tx_changes_after);
+            }
+            TransactionMeta::V4(m) => {
+                let staged = |want: TransactionEventStage| {
+                    m.events
+                        .iter()
+                        .filter(move |e| e.stage == want)
+                        .map(|e| &e.event)
+                };
+                for e in staged(TransactionEventStage::BeforeAllTxs) {
+                    self.event(tx, &mut idx, EventStage::BeforeAllTxs, None, e);
+                }
+                self.changes(&m.tx_changes_before);
+                for (i, op) in m.operations.iter().enumerate() {
+                    for e in op.events.iter() {
+                        self.event(tx, &mut idx, EventStage::Operation, Some(index_u32(i)), e);
+                    }
+                    self.changes(&op.changes);
+                }
+                self.changes(&m.tx_changes_after);
+                for e in staged(TransactionEventStage::AfterTx) {
+                    self.event(tx, &mut idx, EventStage::AfterTx, None, e);
+                }
+                for e in staged(TransactionEventStage::AfterAllTxs) {
+                    self.event(tx, &mut idx, EventStage::AfterAllTxs, None, e);
+                }
+            }
+            // Pre-Soroban metadata carries no contract events or contract state.
+            TransactionMeta::V0(_) | TransactionMeta::V1(_) | TransactionMeta::V2(_) => {}
+        }
+    }
+
+    fn event(
+        &mut self,
+        tx: &TxContext,
+        idx: &mut u32,
+        stage: EventStage,
+        op_index: Option<u32>,
+        ev: &ContractEvent,
+    ) {
+        let event_index = *idx;
+        *idx = idx.saturating_add(1);
+        let Some(contract) = ev.contract_id.as_ref().map(|c| c.0.0) else {
+            return;
+        };
+        let event_type = match ev.type_ {
+            ContractEventType::Contract => "contract",
+            ContractEventType::System => "system",
+            ContractEventType::Diagnostic => return,
+        };
+        if !self.watch.contracts.contains(&contract) {
+            return;
+        }
+        self.items.push(Item::Event(Box::new(RawEvent {
+            tx_index: tx.tx_index,
+            event_index,
+            op_index,
+            stage,
+            tx_hash: tx.tx_hash,
+            tx_successful: tx.tx_successful,
+            contract,
+            event_type,
+            event: ev.clone(),
+        })));
+    }
+
+    fn changes(&mut self, changes: &LedgerEntryChanges) {
+        for change in changes.iter() {
+            let entry = match change {
+                LedgerEntryChange::Created(e)
+                | LedgerEntryChange::Updated(e)
+                | LedgerEntryChange::Restored(e) => e,
+                LedgerEntryChange::Removed(_) | LedgerEntryChange::State(_) => continue,
+            };
+            match &entry.data {
+                LedgerEntryData::ContractData(d)
+                    if d.durability == ContractDataDurability::Persistent =>
+                {
+                    match (&d.contract, &d.key, &d.val) {
+                        (
+                            ScAddress::Contract(id),
+                            ScVal::LedgerKeyContractInstance,
+                            ScVal::ContractInstance(inst),
+                        ) if self.watch.contracts.contains(&id.0.0) => {
+                            self.items.push(Item::Instance {
+                                contract: id.0.0,
+                                executable: inst.executable.clone(),
+                            });
+                        }
+                        (owner, ScVal::ExecutableTag(tag), val) => {
+                            let key = (owner.to_string(), lossy(tag.as_slice()));
+                            if self.watch.external_refs.contains(&key) {
+                                let hash = match val {
+                                    ScVal::Bytes(b) => <[u8; 32]>::try_from(b.as_slice()).ok(),
+                                    _ => None,
+                                };
+                                self.items.push(Item::TagValue {
+                                    owner: key.0,
+                                    tag: key.1,
+                                    hash,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                LedgerEntryData::ContractCode(code) => {
+                    self.uploads.insert(code.hash.0, code.code.to_vec());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Executable tags are compared as text; they are short identifiers in practice.
+pub fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
 }
 
 fn header_entry(lcm: &LedgerCloseMeta) -> &LedgerHeaderHistoryEntry {
@@ -226,46 +403,8 @@ fn transactions(lcm: &LedgerCloseMeta) -> Vec<(&TransactionResultPair, &Transact
     }
 }
 
-/// All events of a transaction in canonical order: fee events charged before
-/// any transaction, operation events by operation, then after-tx and after-all-txs events.
-fn tx_events(meta: &TransactionMeta) -> Vec<(EventStage, Option<u32>, &ContractEvent)> {
-    match meta {
-        TransactionMeta::V3(m) => m
-            .soroban_meta
-            .iter()
-            .flat_map(|s| s.events.iter())
-            .map(|e| (EventStage::Operation, Some(0), e))
-            .collect(),
-        TransactionMeta::V4(m) => {
-            let staged = |want: TransactionEventStage, stage: EventStage| {
-                m.events
-                    .iter()
-                    .filter(move |e| e.stage == want)
-                    .map(move |e| (stage, None, &e.event))
-            };
-            let ops = m.operations.iter().enumerate().flat_map(|(i, op)| {
-                op.events
-                    .iter()
-                    .map(move |e| (EventStage::Operation, Some(index_u32(i)), e))
-            });
-            staged(
-                TransactionEventStage::BeforeAllTxs,
-                EventStage::BeforeAllTxs,
-            )
-            .chain(ops)
-            .chain(staged(TransactionEventStage::AfterTx, EventStage::AfterTx))
-            .chain(staged(
-                TransactionEventStage::AfterAllTxs,
-                EventStage::AfterAllTxs,
-            ))
-            .collect()
-        }
-        TransactionMeta::V0(_) | TransactionMeta::V1(_) | TransactionMeta::V2(_) => Vec::new(),
-    }
-}
-
 /// XDR arrays are bounded far below `u32::MAX`, so this never saturates in practice.
-fn index_u32(i: usize) -> u32 {
+pub(crate) fn index_u32(i: usize) -> u32 {
     u32::try_from(i).unwrap_or(u32::MAX)
 }
 
@@ -273,14 +412,16 @@ fn index_u32(i: usize) -> u32 {
 mod tests {
     use super::*;
     use crate::fixtures::{ChainBuilder, FixtureTx, contract_event, ledger_info};
-    use serde_json::json;
     use stellar_xdr::{Int128Parts, ScVal};
 
     const WATCHED: [u8; 32] = [7; 32];
     const OTHER: [u8; 32] = [8; 32];
 
-    fn watched() -> HashSet<[u8; 32]> {
-        HashSet::from([WATCHED])
+    fn watched() -> WatchSet {
+        WatchSet {
+            contracts: HashSet::from([WATCHED]),
+            ..Default::default()
+        }
     }
 
     fn amount(n: u64) -> ScVal {
@@ -321,8 +462,8 @@ mod tests {
         ]);
         let parsed = parse_ledger(&lcm, &watched()).unwrap();
         assert_eq!(parsed.cursor.ledger, 100);
-        let got: Vec<_> = parsed
-            .events
+        let events: Vec<&RawEvent> = parsed.events().collect();
+        let got: Vec<_> = events
             .iter()
             .map(|e| {
                 (
@@ -330,7 +471,7 @@ mod tests {
                     e.event_index,
                     e.op_index,
                     e.stage,
-                    e.name.as_deref(),
+                    tide_decode::decode_generic(&e.event).name,
                     e.tx_successful,
                 )
             })
@@ -339,17 +480,81 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (0, 0, None, EventStage::BeforeAllTxs, Some("fee"), true),
-                (0, 2, Some(1), EventStage::Operation, Some("transfer"), true),
-                (0, 3, None, EventStage::AfterTx, Some("fee"), true),
-                (1, 0, None, EventStage::BeforeAllTxs, Some("fee"), false),
+                (
+                    0,
+                    0,
+                    None,
+                    EventStage::BeforeAllTxs,
+                    Some("fee".into()),
+                    true
+                ),
+                (
+                    0,
+                    2,
+                    Some(1),
+                    EventStage::Operation,
+                    Some("transfer".into()),
+                    true
+                ),
+                (0, 3, None, EventStage::AfterTx, Some("fee".into()), true),
+                (
+                    1,
+                    0,
+                    None,
+                    EventStage::BeforeAllTxs,
+                    Some("fee".into()),
+                    false
+                ),
             ]
         );
-        assert_eq!(parsed.events[1].data, json!("5"));
-        assert_eq!(parsed.events[1].tx_hash, [1; 32]);
         assert_eq!(
-            parsed.events[1].contract_id,
-            ContractAddress::from_bytes(WATCHED)
+            events[1].event,
+            contract_event(WATCHED, "transfer", amount(5))
+        );
+        assert_eq!(events[1].tx_hash, [1; 32]);
+        assert_eq!(events[1].contract, WATCHED);
+    }
+
+    #[test]
+    fn orders_events_and_upgrades_within_a_transaction() {
+        let mut chain = ChainBuilder::new(100, [0; 32]);
+        let lcm = chain.ledger(vec![FixtureTx {
+            hash: [1; 32],
+            op_events: vec![
+                vec![contract_event(WATCHED, "before", ScVal::Void)],
+                vec![contract_event(WATCHED, "after", ScVal::Void)],
+            ],
+            op_changes: vec![
+                vec![
+                    crate::fixtures::code_upload([5; 32], b"wasm"),
+                    crate::fixtures::instance_write(
+                        WATCHED,
+                        stellar_xdr::ContractExecutable::Wasm(stellar_xdr::Hash([5; 32])),
+                    ),
+                    // Unwatched contracts' instances are ignored.
+                    crate::fixtures::instance_write(
+                        OTHER,
+                        stellar_xdr::ContractExecutable::StellarAsset,
+                    ),
+                ],
+                vec![],
+            ],
+            ..Default::default()
+        }]);
+        let parsed = parse_ledger(&lcm, &watched()).unwrap();
+        let kinds: Vec<&str> = parsed
+            .items
+            .iter()
+            .map(|i| match i {
+                Item::Event(_) => "event",
+                Item::Instance { .. } => "instance",
+                Item::TagValue { .. } => "tag",
+            })
+            .collect();
+        assert_eq!(kinds, ["event", "instance", "event"]);
+        assert_eq!(
+            parsed.uploads.get(&[5; 32]).map(Vec::as_slice),
+            Some(&b"wasm"[..])
         );
     }
 

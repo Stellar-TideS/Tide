@@ -38,6 +38,8 @@ fn event(ledger: u32, idx: u32, c: &ContractAddress) -> NewEvent {
         event_xdr: vec![1, 2, 3],
         wasm_hash: None,
         decode_mode: "generic",
+        fields: None,
+        spec_event: None,
     }
 }
 
@@ -49,11 +51,12 @@ async fn contracts_crud() {
     assert!(s.add_contract(Network::Testnet, &c).await.unwrap());
     assert!(!s.add_contract(Network::Testnet, &c).await.unwrap());
     assert!(s.add_contract(Network::Mainnet, &c).await.unwrap());
-    assert_eq!(
-        s.watched_contracts(Network::Testnet).await.unwrap(),
-        vec![c.clone()]
-    );
-    assert_eq!(s.list_contracts().await.unwrap().len(), 2);
+    let w = s.watched_contracts(Network::Testnet).await.unwrap();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].contract, c);
+    assert_eq!(w[0].executable, None);
+    assert!(s.add_contract(Network::Local, &c).await.unwrap());
+    assert_eq!(s.list_contracts().await.unwrap().len(), 3);
     assert!(s.remove_contract(Network::Testnet, &c).await.unwrap());
     assert!(!s.remove_contract(Network::Testnet, &c).await.unwrap());
     assert!(
@@ -75,7 +78,7 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
     // First page creates the cursor; events span two partitions.
     let l1 = PARTITION_SIZE - 1;
     let first = cursor(l1);
-    s.commit_page(n, None, &first, &[event(l1, 0, &c)])
+    s.commit_page(n, None, &first, &[event(l1, 0, &c)], &[])
         .await
         .unwrap();
     assert_eq!(s.cursor(n).await.unwrap(), Some(first.clone()));
@@ -83,23 +86,29 @@ async fn commit_page_is_atomic_idempotent_and_guarded() {
     let l2 = PARTITION_SIZE;
     let second = cursor(l2);
     let page = [event(l2, 0, &c), event(l2, 1, &c)];
-    s.commit_page(n, Some(&first), &second, &page)
+    s.commit_page(n, Some(&first), &second, &page, &[])
         .await
         .unwrap();
 
     // Replaying with a stale prev cursor is rejected and changes nothing.
     let err = s
-        .commit_page(n, Some(&first), &cursor(l2 + 1), &[event(l2 + 1, 0, &c)])
+        .commit_page(
+            n,
+            Some(&first),
+            &cursor(l2 + 1),
+            &[event(l2 + 1, 0, &c)],
+            &[],
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::CursorConflict { .. }));
     // A second "first" page is rejected too.
-    let err = s.commit_page(n, None, &first, &[]).await.unwrap_err();
+    let err = s.commit_page(n, None, &first, &[], &[]).await.unwrap_err();
     assert!(matches!(err, StoreError::CursorConflict { .. }));
     assert_eq!(s.cursor(n).await.unwrap(), Some(second.clone()));
 
     // Duplicate events are ignored.
-    s.commit_page(n, Some(&second), &cursor(l2 + 1), &page)
+    s.commit_page(n, Some(&second), &cursor(l2 + 1), &page, &[])
         .await
         .unwrap();
 

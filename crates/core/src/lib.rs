@@ -11,16 +11,19 @@ use serde::{Deserialize, Serialize};
 pub enum Network {
     Mainnet,
     Testnet,
+    /// A standalone network, e.g. `stellar/quickstart --local`.
+    Local,
 }
 
 impl Network {
-    pub const ALL: [Network; 2] = [Network::Mainnet, Network::Testnet];
+    pub const ALL: [Network; 3] = [Network::Mainnet, Network::Testnet, Network::Local];
 
     /// Stable identifier used in the database and the API.
     pub fn as_str(self) -> &'static str {
         match self {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
+            Network::Local => "local",
         }
     }
 
@@ -29,6 +32,7 @@ impl Network {
         match self {
             Network::Mainnet => "Public Global Stellar Network ; September 2015",
             Network::Testnet => "Test SDF Network ; September 2015",
+            Network::Local => "Standalone Network ; February 2017",
         }
     }
 }
@@ -40,7 +44,7 @@ impl fmt::Display for Network {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("unknown network {0:?}, expected mainnet or testnet")]
+#[error("unknown network {0:?}, expected mainnet, testnet or local")]
 pub struct UnknownNetwork(pub String);
 
 impl FromStr for Network {
@@ -50,6 +54,7 @@ impl FromStr for Network {
         match s {
             "mainnet" | "pubnet" | "public" => Ok(Network::Mainnet),
             "testnet" => Ok(Network::Testnet),
+            "local" | "standalone" => Ok(Network::Local),
             other => Err(UnknownNetwork(other.to_owned())),
         }
     }
@@ -76,6 +81,45 @@ impl EventStage {
             EventStage::Operation => "operation",
             EventStage::AfterTx => "after_tx",
             EventStage::AfterAllTxs => "after_all_txs",
+        }
+    }
+}
+
+/// The code a contract runs, as recorded in its instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Executable {
+    Wasm {
+        hash: [u8; 32],
+    },
+    /// Built-in Stellar Asset Contract; it has no wasm.
+    StellarAsset,
+    /// CAP-85: the wasm hash is stored by `owner` under the executable tag `tag`.
+    /// `hash` is the resolved value, if known.
+    ExternalRef {
+        owner: String,
+        tag: String,
+        hash: Option<[u8; 32]>,
+    },
+    /// No instance was found (not deployed yet, or archived).
+    Missing,
+}
+
+impl Executable {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Executable::Wasm { .. } => "wasm",
+            Executable::StellarAsset => "stellar_asset",
+            Executable::ExternalRef { .. } => "external_ref",
+            Executable::Missing => "missing",
+        }
+    }
+
+    /// The wasm hash that runs, if any.
+    pub fn wasm_hash(&self) -> Option<[u8; 32]> {
+        match self {
+            Executable::Wasm { hash } => Some(*hash),
+            Executable::ExternalRef { hash, .. } => *hash,
+            Executable::StellarAsset | Executable::Missing => None,
         }
     }
 }

@@ -9,7 +9,8 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
-use tide_core::{ContractAddress, Network};
+use tide_core::{ContractAddress, Executable, Network};
+use tide_decode::ContractSpec;
 use tide_ingest::rpc::RpcClient;
 use tide_ingest::{Ingester, IngesterConfig};
 use tide_store::Store;
@@ -65,7 +66,13 @@ enum ContractsCmd {
         network: Network,
         contract: ContractAddress,
     },
+    /// List contracts and the code they run.
     List,
+    /// Print a contract's decoded spec and executable history as JSON.
+    Spec {
+        network: Network,
+        contract: ContractAddress,
+    },
 }
 
 #[derive(Args)]
@@ -74,12 +81,17 @@ struct IngestArgs {
     testnet_rpc_url: Option<String>,
     #[arg(long, env = "TIDE_MAINNET_RPC_URL")]
     mainnet_rpc_url: Option<String>,
+    /// RPC of a standalone network, e.g. quickstart `--local` (http://localhost:8000/rpc).
+    #[arg(long, env = "TIDE_LOCAL_RPC_URL")]
+    local_rpc_url: Option<String>,
     /// First testnet ledger when no cursor exists (default: latest).
     #[arg(long, env = "TIDE_TESTNET_START_LEDGER")]
     testnet_start_ledger: Option<u32>,
     /// First mainnet ledger when no cursor exists (default: latest).
     #[arg(long, env = "TIDE_MAINNET_START_LEDGER")]
     mainnet_start_ledger: Option<u32>,
+    #[arg(long, env = "TIDE_LOCAL_START_LEDGER")]
+    local_start_ledger: Option<u32>,
     #[arg(long, env = "TIDE_BATCH_SIZE", default_value_t = 10)]
     batch_size: u32,
     #[arg(long, env = "TIDE_POLL_INTERVAL_MS", default_value_t = 2000)]
@@ -145,9 +157,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     "stage": e.stage,
                     "type": e.event_type,
                     "name": e.name,
+                    "spec_event": e.spec_event,
                     "topics": e.topics,
                     "data": e.data,
+                    "fields": e.fields,
                     "decode_mode": e.decode_mode,
+                    "wasm_hash": e.wasm_hash,
                 });
                 println!("{line}");
             }
@@ -174,9 +189,51 @@ async fn contracts(store: &Store, cmd: ContractsCmd) -> anyhow::Result<()> {
             }
         }
         ContractsCmd::List => {
-            for (network, contract) in store.list_contracts().await? {
-                println!("{network}\t{contract}");
+            for (network, w) in store.list_contracts().await? {
+                let exec = w.executable.as_ref();
+                let kind = exec.map_or("unresolved", Executable::kind);
+                let wasm = exec
+                    .and_then(Executable::wasm_hash)
+                    .map(hex::encode)
+                    .unwrap_or_else(|| "-".into());
+                println!("{network}\t{}\t{kind}\t{wasm}", w.contract);
             }
+        }
+        ContractsCmd::Spec { network, contract } => {
+            let Some(w) = store.contract(network, &contract).await? else {
+                bail!("{contract} is not registered on {network}");
+            };
+            let exec = w.executable.as_ref();
+            let hash = exec.and_then(Executable::wasm_hash);
+            let spec = match hash {
+                Some(h) => match store.wasm_spec(&h).await? {
+                    Some(xdr) => Some(ContractSpec::from_xdr(&xdr)?.to_json()),
+                    None => None,
+                },
+                None => None,
+            };
+            let history: Vec<_> = store
+                .executable_history(network, &contract)
+                .await?
+                .into_iter()
+                .map(|(ledger, e, source)| {
+                    json!({
+                        "ledger": ledger,
+                        "kind": e.kind(),
+                        "wasm_hash": e.wasm_hash().map(hex::encode),
+                        "source": source,
+                    })
+                })
+                .collect();
+            let out = json!({
+                "network": network,
+                "contract_id": contract.as_str(),
+                "executable": exec.map(Executable::kind),
+                "wasm_hash": hash.map(hex::encode),
+                "spec": spec,
+                "history": history,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
     }
     Ok(())
@@ -197,9 +254,12 @@ async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
             args.mainnet_rpc_url,
             args.mainnet_start_ledger,
         ),
+        (Network::Local, args.local_rpc_url, args.local_start_ledger),
     ];
     if networks.iter().all(|(_, url, _)| url.is_none()) {
-        bail!("no network configured: set TIDE_TESTNET_RPC_URL and/or TIDE_MAINNET_RPC_URL");
+        bail!(
+            "no network configured: set TIDE_TESTNET_RPC_URL, TIDE_MAINNET_RPC_URL or TIDE_LOCAL_RPC_URL"
+        );
     }
     telemetry::init_metrics(args.metrics_addr)?;
     info!(addr = %args.metrics_addr, "metrics at /metrics");

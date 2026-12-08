@@ -10,6 +10,9 @@ use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use tide_core::{ContractAddress, EventStage, Network};
 
+mod contracts;
+pub use contracts::{ExecutableChange, WatchedContract};
+
 /// Ledgers per `events` partition (about two months of mainnet at ~5 s per ledger).
 pub const PARTITION_SIZE: u32 = 1_000_000;
 
@@ -64,6 +67,10 @@ pub struct NewEvent {
     pub event_xdr: Vec<u8>,
     pub wasm_hash: Option<[u8; 32]>,
     pub decode_mode: &'static str,
+    /// Typed parameters from the spec or token decoder.
+    pub fields: Option<Value>,
+    /// Spec event type name when decoded from the spec.
+    pub spec_event: Option<String>,
 }
 
 /// An event as read back from the database.
@@ -84,6 +91,10 @@ pub struct StoredEvent {
     pub topics: Value,
     pub data: Value,
     pub decode_mode: String,
+    pub fields: Option<Value>,
+    pub spec_event: Option<String>,
+    /// Hex wasm hash the event was decoded with.
+    pub wasm_hash: Option<String>,
 }
 
 pub struct Store {
@@ -143,29 +154,6 @@ impl Store {
         Ok(r.rows_affected() == 1)
     }
 
-    pub async fn list_contracts(&self) -> Result<Vec<(Network, ContractAddress)>> {
-        let rows =
-            sqlx::query("SELECT network, contract_id FROM contracts ORDER BY network, contract_id")
-                .fetch_all(&self.pool)
-                .await?;
-        rows.iter()
-            .map(|r| {
-                let n: String = r.try_get("network")?;
-                let c: String = r.try_get("contract_id")?;
-                Ok((parse_network(&n)?, parse_contract(&c)?))
-            })
-            .collect()
-    }
-
-    pub async fn watched_contracts(&self, network: Network) -> Result<Vec<ContractAddress>> {
-        let rows: Vec<String> =
-            sqlx::query_scalar("SELECT contract_id FROM contracts WHERE network = $1")
-                .bind(network.as_str())
-                .fetch_all(&self.pool)
-                .await?;
-        rows.iter().map(|c| parse_contract(c)).collect()
-    }
-
     pub async fn cursor(&self, network: Network) -> Result<Option<Cursor>> {
         let row = sqlx::query(
             "SELECT ledger, ledger_hash, close_time FROM ingest_cursors WHERE network = $1",
@@ -185,7 +173,8 @@ impl Store {
         }))
     }
 
-    /// Atomically inserts a page of events and advances the cursor from `prev` to `next`.
+    /// Atomically inserts a page of events and executable changes, and advances the
+    /// cursor from `prev` to `next`.
     ///
     /// Event inserts are idempotent. The cursor only moves if it still equals `prev`,
     /// so two ingesters on one network cannot interleave.
@@ -195,12 +184,16 @@ impl Store {
         prev: Option<&Cursor>,
         next: &Cursor,
         events: &[NewEvent],
+        changes: &[ExecutableChange],
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
 
         let created = self.ensure_partitions(&mut tx, events).await?;
         for chunk in events.chunks(INSERT_CHUNK) {
             insert_events(&mut tx, network, chunk).await?;
+        }
+        for c in changes {
+            contracts::record_executable(&mut tx, network, c, "ledger").await?;
         }
 
         let moved = match prev {
@@ -253,7 +246,8 @@ impl Store {
     ) -> Result<Vec<StoredEvent>> {
         let rows = sqlx::query(
             "SELECT network, ledger, tx_index, event_index, op_index, stage, contract_id,
-                    tx_hash, tx_successful, close_time, event_type, name, topics, data, decode_mode
+                    tx_hash, tx_successful, close_time, event_type, name, topics, data, decode_mode,
+                    fields, spec_event, wasm_hash
              FROM events
              WHERE network = $1 AND ($2::text IS NULL OR contract_id = $2)
              ORDER BY ledger DESC, tx_index DESC, event_index DESC
@@ -313,7 +307,7 @@ async fn insert_events(
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
         "INSERT INTO events (network, ledger, tx_index, event_index, op_index, stage, contract_id,
          tx_hash, tx_successful, close_time, event_type, name, topics, data, event_xdr,
-         wasm_hash, decode_mode) ",
+         wasm_hash, decode_mode, fields, spec_event) ",
     );
     let mut bad = None;
     qb.push_values(events, |mut b, e| {
@@ -341,7 +335,9 @@ async fn insert_events(
             .push_bind(e.data.clone())
             .push_bind(e.event_xdr.clone())
             .push_bind(e.wasm_hash.map(|h| h.to_vec()))
-            .push_bind(e.decode_mode);
+            .push_bind(e.decode_mode)
+            .push_bind(e.fields.clone())
+            .push_bind(e.spec_event.clone());
     });
     if let Some(ledger) = bad {
         return Err(StoreError::Corrupt(format!(
@@ -373,17 +369,22 @@ fn stored_event(r: &sqlx::postgres::PgRow) -> Result<StoredEvent> {
         topics: r.try_get("topics")?,
         data: r.try_get("data")?,
         decode_mode: r.try_get("decode_mode")?,
+        fields: r.try_get("fields")?,
+        spec_event: r.try_get("spec_event")?,
+        wasm_hash: r
+            .try_get::<Option<Vec<u8>>, _>("wasm_hash")?
+            .map(hex::encode),
     })
 }
 
-fn to_u32(v: i64, col: &str) -> Result<u32> {
+pub(crate) fn to_u32(v: i64, col: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| StoreError::Corrupt(format!("{col} out of range: {v}")))
 }
 
-fn parse_network(s: &str) -> Result<Network> {
+pub(crate) fn parse_network(s: &str) -> Result<Network> {
     Network::from_str(s).map_err(|e| StoreError::Corrupt(e.to_string()))
 }
 
-fn parse_contract(s: &str) -> Result<ContractAddress> {
+pub(crate) fn parse_contract(s: &str) -> Result<ContractAddress> {
     ContractAddress::from_str(s).map_err(|e| StoreError::Corrupt(e.to_string()))
 }

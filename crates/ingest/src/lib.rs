@@ -2,6 +2,8 @@
 
 pub mod ingester;
 pub mod ledger;
+pub mod pipeline;
+pub mod resolver;
 pub mod rpc;
 
 #[cfg(any(test, feature = "fixtures"))]

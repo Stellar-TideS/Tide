@@ -16,6 +16,7 @@ tide-ingest = { path = "crates/ingest" }
 
 stellar-xdr = { version = "30.0.0", default-features = false, features = ["std", "alloc", "base64"] }
 stellar-strkey = "1.0.1"
+soroban-spec = "30.0.0"
 
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
 tokio-util = "0.7"
