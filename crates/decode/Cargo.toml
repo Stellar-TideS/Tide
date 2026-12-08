@@ -1,0 +1,19 @@
+[package]
+name = "tide-decode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+stellar-xdr = { workspace = true, features = ["serde"] }
+soroban-spec.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+# Test contracts for Tide's decoder. Separate workspace: built to wasm, outputs are checked in.
+# Regenerate with ./build.sh (needs the wasm32v1-none target).
+[workspace]
+resolver = "3"
+members = ["events-v1", "events-v2", "gen"]
+
+[workspace.dependencies]
+# 25.x is the newest SDK that builds without stellar-cli (26+ require it for spec shaking).
+soroban-sdk = "=25.3.0"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
