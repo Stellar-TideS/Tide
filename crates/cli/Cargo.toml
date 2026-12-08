@@ -1,0 +1,30 @@
+[package]
+name = "tide-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tide"
+path = "src/main.rs"
+
+[dependencies]
+tide-core.workspace = true
+tide-store.workspace = true
+tide-ingest.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-opentelemetry.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+metrics-exporter-prometheus.workspace = true
+
+[lints]
+workspace = true

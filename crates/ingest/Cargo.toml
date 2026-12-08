@@ -1,0 +1,41 @@
+[package]
+name = "tide-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tide-core.workspace = true
+tide-decode.workspace = true
+tide-store.workspace = true
+stellar-xdr.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand.workspace = true
+
+[features]
+fixtures = []
+
+[dev-dependencies]
+tide-ingest = { path = ".", features = ["fixtures"] }
+tide-store = { workspace = true, features = ["testing"] }
+wiremock.workspace = true
+tide-core.workspace = true
+stellar-xdr.workspace = true
+tokio-util.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

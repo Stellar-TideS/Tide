@@ -1,0 +1,284 @@
+//! `tide`: the Tide command-line entry point.
+
+mod telemetry;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use tide_core::{ContractAddress, Network};
+use tide_ingest::rpc::RpcClient;
+use tide_ingest::{Ingester, IngesterConfig};
+use tide_store::Store;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+#[derive(Parser)]
+#[command(name = "tide", version, about = "Soroban event indexer")]
+struct Cli {
+    #[arg(long, env = "TIDE_DATABASE_URL", global = true, hide_env_values = true)]
+    database_url: Option<String>,
+
+    #[arg(
+        long,
+        env = "TIDE_LOG_FORMAT",
+        value_enum,
+        default_value = "text",
+        global = true
+    )]
+    log_format: telemetry::LogFormat,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Apply database migrations.
+    Migrate,
+    /// Manage indexed contracts.
+    #[command(subcommand)]
+    Contracts(ContractsCmd),
+    /// Run live ingestion for every network with an RPC URL.
+    Ingest(IngestArgs),
+    /// Print recent events as JSON lines, newest first.
+    Events {
+        network: Network,
+        #[arg(long)]
+        contract: Option<ContractAddress>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContractsCmd {
+    Add {
+        network: Network,
+        contract: ContractAddress,
+    },
+    Remove {
+        network: Network,
+        contract: ContractAddress,
+    },
+    List,
+}
+
+#[derive(Args)]
+struct IngestArgs {
+    #[arg(long, env = "TIDE_TESTNET_RPC_URL")]
+    testnet_rpc_url: Option<String>,
+    #[arg(long, env = "TIDE_MAINNET_RPC_URL")]
+    mainnet_rpc_url: Option<String>,
+    /// First testnet ledger when no cursor exists (default: latest).
+    #[arg(long, env = "TIDE_TESTNET_START_LEDGER")]
+    testnet_start_ledger: Option<u32>,
+    /// First mainnet ledger when no cursor exists (default: latest).
+    #[arg(long, env = "TIDE_MAINNET_START_LEDGER")]
+    mainnet_start_ledger: Option<u32>,
+    #[arg(long, env = "TIDE_BATCH_SIZE", default_value_t = 10)]
+    batch_size: u32,
+    #[arg(long, env = "TIDE_POLL_INTERVAL_MS", default_value_t = 2000)]
+    poll_interval_ms: u64,
+    #[arg(long, env = "TIDE_RPC_TIMEOUT_SECS", default_value_t = 30)]
+    rpc_timeout_secs: u64,
+    #[arg(long, env = "TIDE_METRICS_ADDR", default_value = "0.0.0.0:9100")]
+    metrics_addr: SocketAddr,
+    /// Apply migrations before starting.
+    #[arg(long, env = "TIDE_MIGRATE")]
+    migrate: bool,
+}
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    let _guard = match telemetry::init(cli.log_format) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match run(cli).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            error!("{e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let url = cli
+        .database_url
+        .context("set --database-url or TIDE_DATABASE_URL")?;
+    let store = Store::connect(&url, 10)
+        .await
+        .context("connect to database")?;
+
+    match cli.command {
+        Command::Migrate => {
+            store.migrate().await?;
+            info!("migrations applied");
+        }
+        Command::Contracts(cmd) => contracts(&store, cmd).await?,
+        Command::Events {
+            network,
+            contract,
+            limit,
+        } => {
+            for e in store
+                .recent_events(network, contract.as_ref(), limit)
+                .await?
+            {
+                let line = json!({
+                    "id": format!("{}-{}-{}", e.ledger, e.tx_index, e.event_index),
+                    "ledger": e.ledger,
+                    "close_time": e.close_time,
+                    "contract_id": e.contract_id,
+                    "tx_hash": e.tx_hash,
+                    "tx_successful": e.tx_successful,
+                    "stage": e.stage,
+                    "type": e.event_type,
+                    "name": e.name,
+                    "topics": e.topics,
+                    "data": e.data,
+                    "decode_mode": e.decode_mode,
+                });
+                println!("{line}");
+            }
+        }
+        Command::Ingest(args) => ingest(store, args).await?,
+    }
+    Ok(())
+}
+
+async fn contracts(store: &Store, cmd: ContractsCmd) -> anyhow::Result<()> {
+    match cmd {
+        ContractsCmd::Add { network, contract } => {
+            if store.add_contract(network, &contract).await? {
+                println!("added {contract} on {network}");
+            } else {
+                println!("{contract} on {network} is already registered");
+            }
+        }
+        ContractsCmd::Remove { network, contract } => {
+            if store.remove_contract(network, &contract).await? {
+                println!("removed {contract} on {network}");
+            } else {
+                println!("{contract} on {network} was not registered");
+            }
+        }
+        ContractsCmd::List => {
+            for (network, contract) in store.list_contracts().await? {
+                println!("{network}\t{contract}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn ingest(store: Store, args: IngestArgs) -> anyhow::Result<()> {
+    if args.migrate {
+        store.migrate().await?;
+    }
+    let networks = [
+        (
+            Network::Testnet,
+            args.testnet_rpc_url,
+            args.testnet_start_ledger,
+        ),
+        (
+            Network::Mainnet,
+            args.mainnet_rpc_url,
+            args.mainnet_start_ledger,
+        ),
+    ];
+    if networks.iter().all(|(_, url, _)| url.is_none()) {
+        bail!("no network configured: set TIDE_TESTNET_RPC_URL and/or TIDE_MAINNET_RPC_URL");
+    }
+    telemetry::init_metrics(args.metrics_addr)?;
+    info!(addr = %args.metrics_addr, "metrics at /metrics");
+
+    let store = Arc::new(store);
+    let cancel = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+    for (network, url, start_ledger) in networks {
+        let Some(url) = url else { continue };
+        let rpc = RpcClient::new(url, Duration::from_secs(args.rpc_timeout_secs))?;
+        let cfg = IngesterConfig {
+            batch_size: args.batch_size,
+            poll_interval: Duration::from_millis(args.poll_interval_ms),
+            start_ledger,
+            ..IngesterConfig::new(network)
+        };
+        let ingester = Ingester::new(cfg, Arc::new(rpc), store.clone());
+        let token = cancel.child_token();
+        tasks.spawn(async move { (network, ingester.run(token).await) });
+    }
+
+    let mut failed = false;
+    tokio::select! {
+        () = shutdown_signal() => info!("shutdown requested; finishing in-flight pages"),
+        Some(joined) = tasks.join_next() => {
+            failed = report(joined);
+        }
+    }
+    cancel.cancel();
+    while let Some(joined) = tasks.join_next().await {
+        failed |= report(joined);
+    }
+    if failed {
+        bail!("ingestion stopped with errors");
+    }
+    info!("ingestion stopped cleanly");
+    Ok(())
+}
+
+/// Logs a finished ingester task; returns true if it failed.
+fn report(
+    joined: Result<(Network, Result<(), tide_ingest::IngestError>), tokio::task::JoinError>,
+) -> bool {
+    match joined {
+        Ok((_, Ok(()))) => false,
+        Ok((network, Err(e))) => {
+            error!(%network, error = %e, "ingester failed");
+            true
+        }
+        Err(e) => {
+            error!(error = %e, "ingester task panicked");
+            true
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            warn!(error = %e, "cannot listen for ctrl-c");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let term = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                warn!(error = %e, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = term => {}
+    }
+}

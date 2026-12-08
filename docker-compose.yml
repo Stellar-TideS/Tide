@@ -1,0 +1,47 @@
+# Local development stack.
+#   docker compose up -d postgres                 # database only
+#   docker compose --profile local up -d          # + local Stellar network (quickstart, RPC on :8000/rpc)
+#   docker compose --profile app up -d            # + Tide ingesting public testnet
+#   docker compose --profile observability up -d  # + Jaeger for traces (UI on :16686)
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: tide
+      POSTGRES_PASSWORD: tide
+      POSTGRES_DB: tide
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tide"]
+      interval: 2s
+      retries: 30
+
+  quickstart:
+    profiles: [local]
+    image: stellar/quickstart:latest
+    command: ["--local", "--enable", "core,rpc"]
+    ports: ["8000:8000"]
+
+  jaeger:
+    profiles: [observability]
+    image: jaegertracing/jaeger:2.11.0
+    ports: ["16686:16686", "4318:4318"]
+
+  tide:
+    profiles: [app]
+    build: .
+    command: ["ingest", "--migrate"]
+    environment:
+      TIDE_DATABASE_URL: postgres://tide:tide@postgres:5432/tide
+      TIDE_TESTNET_RPC_URL: ${TIDE_TESTNET_RPC_URL:-https://soroban-testnet.stellar.org}
+      TIDE_LOG_FORMAT: json
+      RUST_LOG: info
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    ports: ["9100:9100"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
